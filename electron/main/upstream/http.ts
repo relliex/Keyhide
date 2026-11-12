@@ -1,8 +1,9 @@
 import http, { type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders } from 'http'
 import https from 'https'
-import type { UpstreamPlatform, UpstreamKey } from '../../shared/types'
+import type { ApiProtocol, UpstreamPlatform, UpstreamKey } from '../../shared/types'
+import { protocolFromRoutePrefix } from '../../shared/protocols'
 
-export const BACKEND_VERSION = '1.1.0'
+export const BACKEND_VERSION = '1.1.1'
 const hopByHop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
 const protocolHeaders = ['anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access', 'openai-beta', 'openai-organization', 'openai-project', 'x-stainless-arch', 'x-stainless-lang', 'x-stainless-os', 'x-stainless-package-version', 'x-stainless-retry-count', 'x-stainless-runtime', 'x-stainless-runtime-version', 'x-stainless-timeout', 'x-goog-api-key']
 
@@ -43,14 +44,48 @@ export function buildUpstreamHeaders(platform: UpstreamPlatform, key: UpstreamKe
 
 export function responseHeaders(headers: IncomingHttpHeaders): OutgoingHttpHeaders { return filteredHeaders(headers) }
 
-export function splitProxyPath(path: string): { upstreamPath: string; platformId?: string } {
-  const pathname = path.split('?')[0]
+export interface SplitProxyPath {
+  /** 转发给上游的标准路径，已去掉 /chat、/responses、/claude、/gemini 等下游命名空间。 */
+  upstreamPath: string
+  platformId?: string
+  /** 下游路径显式指定的协议；旧版 /v1 路径为空，仍按端点识别。 */
+  namespaceProtocol?: ApiProtocol
+}
+
+export function splitProxyPath(path: string): SplitProxyPath {
+  const queryIndex = path.indexOf('?')
+  const pathname = queryIndex < 0 ? path : path.slice(0, queryIndex)
+  const query = queryIndex < 0 ? '' : path.slice(queryIndex)
+  const segments = pathname.split('/').filter(Boolean)
+  const decodePlatformId = (value: string): string => {
+    const platformId = decodeURIComponent(value)
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(platformId)) throw new Error('平台 ID 无效')
+    return platformId
+  }
+  const namespaced = (start: number, platformId?: string): SplitProxyPath | null => {
+    const protocol = protocolFromRoutePrefix(segments[start] || '')
+    if (!protocol) return null
+    const version = segments[start + 1]
+    // Gemini 原生 API 同时存在 v1 与 v1beta 路径，其他协议只接受 v1。
+    const accepted = protocol === 'gemini' ? ['v1', 'v1beta'] : ['v1']
+    if (!accepted.includes(version || '')) throw new Error(`协议入口 /${segments[start]} 只接受 /${accepted.join(' 或 /')} 路径`)
+    const rest = segments.slice(start + 1)
+    return { upstreamPath: `/${rest.join('/')}${query}`, platformId, namespaceProtocol: protocol }
+  }
+  // /chat/...、/responses/...、/claude/...、/gemini/...
+  const rootNamespace = namespaced(0)
+  if (rootNamespace) return rootNamespace
+  // /{platformId}/chat/... 等形式，保留显式平台绑定；不能把旧版 /v1/chat/completions 误判为平台前缀。
+  if (segments.length >= 3 && !['v1', 'v1beta'].includes(segments[0]) && protocolFromRoutePrefix(segments[1])) {
+    const platformId = decodePlatformId(segments[0])
+    const platformNamespace = namespaced(1, platformId)
+    if (platformNamespace) return platformNamespace
+  }
+  // 旧版 /v1 与 /v1beta 路径继续兼容，但无法区分 OpenAI Chat 与 Responses。
   if (pathname === '/v1' || pathname.startsWith('/v1/') || pathname === '/v1beta' || pathname.startsWith('/v1beta/')) return { upstreamPath: path }
   const match = /^\/([^/]+)(?=\/(?:v1|v1beta)(?:\/|$))/.exec(pathname)
-  if (!match) throw new Error('请求路径必须以 /v1、/v1beta 或 /{platformId}/v1 开头')
-  const platformId = decodeURIComponent(match[1])
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(platformId)) throw new Error('平台 ID 无效')
-  return { upstreamPath: path.slice(match[0].length), platformId }
+  if (!match) throw new Error('请求路径必须以 /chat、/responses、/claude、/gemini、/v1、/v1beta 或 /{platformId}/... 开头')
+  return { upstreamPath: path.slice(match[0].length), platformId: decodePlatformId(match[1]) }
 }
 
 /** 移除下游 Gemini query key，绝不把它转发给上游；无此参数时保持原始编码字节。 */

@@ -24,6 +24,37 @@ export const PROTOCOL_OPTIONS: { value: ApiProtocol; label: string }[] = [
   { value: 'gemini', label: 'Gemini Native generateContent' }
 ]
 
+/** 四个下游协议各自使用独立路径前缀，避免客户端把 Chat 与 Responses 混在同一个 /v1 入口。 */
+export const PROTOCOL_ROUTE_PREFIX: Record<ApiProtocol, string> = {
+  anthropic: 'claude',
+  'openai-chat': 'chat',
+  'openai-responses': 'responses',
+  gemini: 'gemini'
+}
+
+/** 供 UI 展示的基础地址路径，例如 /chat、/responses。 */
+export const PROTOCOL_BASE_PATH: Record<ApiProtocol, string> = {
+  anthropic: '/claude',
+  'openai-chat': '/chat',
+  'openai-responses': '/responses',
+  gemini: '/gemini'
+}
+
+/** 实际生成端点的路径，例如 /chat/v1/chat/completions。 */
+export const PROTOCOL_ENDPOINT_PATH: Record<ApiProtocol, string> = {
+  anthropic: '/claude/v1/messages',
+  'openai-chat': '/chat/v1/chat/completions',
+  'openai-responses': '/responses/v1/responses',
+  gemini: '/gemini/v1beta/models/{model}:generateContent'
+}
+
+export function protocolFromRoutePrefix(prefix: string): ApiProtocol | null {
+  for (const [protocol, value] of Object.entries(PROTOCOL_ROUTE_PREFIX)) {
+    if (value === prefix) return protocol as ApiProtocol
+  }
+  return null
+}
+
 export function protocolLabel(value: string | null | undefined): string {
   if (!value) return '未记录'
   return PROTOCOL_LABELS[value as LogProtocol] || value

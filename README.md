@@ -9,7 +9,7 @@
 <h3>本地 AI 中转服务 · API 密钥保护 · 多平台聚合代理</h3>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.0-purple.svg)](https://github.com/relliex/Keyhide/releases)
+[![Version](https://img.shields.io/badge/version-1.1.1-purple.svg)](https://github.com/relliex/Keyhide/releases)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F.svg)](https://www.electronjs.org)
 [![Platform](https://img.shields.io/badge/platform-Windows-blue.svg)](https://github.com/relliex/Keyhide/releases)
 
@@ -32,8 +32,9 @@ Keyhide 是一个运行在本地的 AI 中转代理服务。它为你生成一�
 
 **核心价值**：当你把项目上传到 GitHub 时，代码里只有伪装凭证，真实的 API Key 永远留在本地，不会泄露。
 
-### 🆕 1.1.0 更新
+### 🆕 1.1.1 更新
 
+- **四个独立下游入口**：`/chat`、`/responses`、`/claude`、`/gemini` 分别对应 OpenAI Chat、OpenAI Responses、Anthropic Messages、Gemini generateContent，避免 Chat 与 Responses 在同一个 `/v1` 入口混淆。
 - 四种生成接口双向适配：Anthropic Messages、OpenAI Chat Completions、OpenAI Responses、Gemini Native generateContent。上游选择实际支持的一种，下游可使用任意一种，转换自动完成。
 - 模型别名：为真实模型配置多个公开名称，并可选择是否继续显示原名；下游请求别名时自动替换为真实模型。
 - Key 故障处理提供三档策略：暂时冷却、完全忽略错误、出错即禁用；普通限流不会再一律标记为额度耗尽。
@@ -71,7 +72,7 @@ Keyhide 是一个运行在本地的 AI 中转代理服务。它为你生成一�
 #### 方式一：下载安装包（推荐普通用户）
 
 1. 前往 [Releases](../../releases) 页面下载最新版本
-2. 运行 `Keyhide-Setup-1.1.0.exe` 安装，或使用 `Keyhide-Portable-1.1.0.exe` 免安装运行
+2. 运行 `Keyhide-Setup-1.1.1.exe` 安装，或使用 `Keyhide-Portable-1.1.1.exe` 免安装运行
 3. 打开 Keyhide，进入「上游平台」页面
 4. 点击「添加平台」，填写：
    - **平台名称**：例如 `OpenAI 官方`
@@ -113,7 +114,7 @@ from openai import OpenAI
 
 client = OpenAI(
     api_key="sk-keyhide-xxxxxxxxxxxx",  # Keyhide 生成的伪装 Key
-    base_url="http://127.0.0.1:7860/v1"  # Keyhide 的本地地址
+    base_url="http://127.0.0.1:7860/chat/v1"  # OpenAI Chat 独立入口
 )
 
 response = client.chat.completions.create(
@@ -129,7 +130,7 @@ from anthropic import Anthropic
 
 client = Anthropic(
     api_key="sk-keyhide-xxxxxxxxxxxx",
-    base_url="http://127.0.0.1:7860"
+    base_url="http://127.0.0.1:7860/claude"
 )
 
 message = client.messages.create(
@@ -146,9 +147,37 @@ import OpenAI from 'openai'
 
 const client = new OpenAI({
   apiKey: 'sk-keyhide-xxxxxxxxxxxx',
-  baseURL: 'http://127.0.0.1:7860/v1'
+  baseURL: 'http://127.0.0.1:7860/chat/v1'
 })
 ```
+
+#### 🔌 四种独立接入地址
+
+| 协议 | SDK base URL | 实际请求端点 |
+| --- | --- | --- |
+| OpenAI Chat Completions | `http://127.0.0.1:7860/chat/v1` | `/chat/v1/chat/completions` |
+| OpenAI Responses | `http://127.0.0.1:7860/responses/v1` | `/responses/v1/responses` |
+| Anthropic Messages | `http://127.0.0.1:7860/claude` | `/claude/v1/messages` |
+| Gemini Native | `http://127.0.0.1:7860/gemini` | `/gemini/v1beta/models/{model}:generateContent` |
+
+旧版 `/v1` 入口继续兼容，但 OpenAI Chat 与 Responses 共用 `/v1` 时，客户端可能自行拼接 `/v1/chat/completions`。建议使用上表的独立地址。入口前缀只用于选择接入地址和模型列表格式；实际请求端点决定下游格式，四种输入格式都会自动转换到平台配置的上游协议。
+
+**CC Switch 接入**：OpenAI Responses 供应商必须在「高级选项」开启「完整 URL 模式」，端点填写 `http://127.0.0.1:7860/responses/v1/responses`。否则 CC Switch 默认会在 base URL 后拼接 `/v1/chat/completions`，Keyhide 只能按 Chat 处理。OpenAI Chat 供应商的 base URL 使用 `http://127.0.0.1:7860/chat`。
+
+#### 四种协议字段对照
+
+| 能力 | Anthropic Messages | OpenAI Chat | OpenAI Responses | Gemini Native |
+| --- | --- | --- | --- | --- |
+| 系统指令 | `system` | `messages` 中的 `system` / `developer` | `instructions` | `systemInstruction` |
+| 消息角色 | user / assistant | user / assistant / system / developer / tool | user / assistant / system / developer | user / model |
+| 文本 | `content[].text` | `messages[].content` | `input_text` / `output_text` | `parts[].text` |
+| 图片 | base64 `image` 块 | `image_url` data URL | `input_image` data URL | `inlineData` |
+| 工具声明 | `input_schema` | `function.parameters` | `parameters` | `functionDeclarations.parameters` |
+| 工具调用 | `tool_use` | `tool_calls` | `function_call` | `functionCall` |
+| 工具结果 | `tool_result` | `role: tool` | `function_call_output` | `functionResponse` |
+| 用量 | input / output_tokens | prompt / completion_tokens | input / output_tokens | promptTokenCount / candidatesTokenCount |
+
+Keyhide 先把四种格式归一化为统一的内部结构（系统指令、文本、图片、工具调用、工具结果、停止原因、用量），再编码成目标协议。无法等价表达的可选字段会安全忽略，只有会影响语义的字段才返回字段级 400。
 
 ### ⚙️ 高级配置
 
@@ -160,7 +189,7 @@ const client = new OpenAI({
 | **按模型 (by-model)** | 严格根据模型名查找支持该模型的平台                 |
 | **按路径 (by-path)**  | 所有请求都使用默认平台                             |
 
-你也可以在请求路径中指定平台：`http://127.0.0.1:7860/{platformId}/v1/chat/completions`
+你也可以在请求路径中指定平台：`http://127.0.0.1:7860/{platformId}/chat/v1/chat/completions`，其他协议同样支持 `/{platformId}/responses/...`、`/{platformId}/claude/...` 和 `/{platformId}/gemini/...`。
 
 #### 容错配置
 
@@ -234,8 +263,9 @@ Keyhide is a local AI relay proxy service. It generates a pair of **masked URL a
 
 **Core value**: When you upload your project to GitHub, the code only contains masked credentials — your real API keys never leave your local machine.
 
-### 🆕 What's New in 1.1.0
+### 🆕 What's New in 1.1.1
 
+- **Four dedicated downstream entries**: `/chat`, `/responses`, `/claude` and `/gemini` map to OpenAI Chat, OpenAI Responses, Anthropic Messages and Gemini generateContent, so Chat and Responses no longer share an ambiguous `/v1` entry.
 - Bidirectional support for four generation APIs: Anthropic Messages, OpenAI Chat Completions, OpenAI Responses and Gemini Native generateContent. Choose one for the upstream and use any of them downstream.
 - Model aliases: publish multiple names for a real upstream model and optionally keep the original name visible.
 - Three key error policies: temporary cooldown, fully ignore errors, or disable the key.
@@ -273,7 +303,7 @@ Keyhide is a local AI relay proxy service. It generates a pair of **masked URL a
 #### Option 1: Download Installer (Recommended for users)
 
 1. Go to the [Releases](../../releases) page and download the latest version
-2. Run `Keyhide-Setup-1.1.0.exe` to install, or use `Keyhide-Portable-1.1.0.exe` for portable mode
+2. Run `Keyhide-Setup-1.1.1.exe` to install, or use `Keyhide-Portable-1.1.1.exe` for portable mode
 3. Open Keyhide and navigate to the **Upstream Platforms** page
 4. Click **Add Platform** and fill in:
    - **Platform Name**: e.g., `OpenAI Official`
@@ -315,7 +345,7 @@ from openai import OpenAI
 
 client = OpenAI(
     api_key="sk-keyhide-xxxxxxxxxxxx",  # Masked key from Keyhide
-    base_url="http://127.0.0.1:7860/v1"  # Keyhide local address
+    base_url="http://127.0.0.1:7860/chat/v1"  # Dedicated OpenAI Chat entry
 )
 
 response = client.chat.completions.create(
@@ -331,7 +361,7 @@ from anthropic import Anthropic
 
 client = Anthropic(
     api_key="sk-keyhide-xxxxxxxxxxxx",
-    base_url="http://127.0.0.1:7860"
+    base_url="http://127.0.0.1:7860/claude"
 )
 
 message = client.messages.create(
@@ -348,9 +378,37 @@ import OpenAI from 'openai'
 
 const client = new OpenAI({
   apiKey: 'sk-keyhide-xxxxxxxxxxxx',
-  baseURL: 'http://127.0.0.1:7860/v1'
+  baseURL: 'http://127.0.0.1:7860/chat/v1'
 })
 ```
+
+#### 🔌 Four Dedicated Entries
+
+| Protocol | SDK base URL | Actual endpoint |
+| --- | --- | --- |
+| OpenAI Chat Completions | `http://127.0.0.1:7860/chat/v1` | `/chat/v1/chat/completions` |
+| OpenAI Responses | `http://127.0.0.1:7860/responses/v1` | `/responses/v1/responses` |
+| Anthropic Messages | `http://127.0.0.1:7860/claude` | `/claude/v1/messages` |
+| Gemini Native | `http://127.0.0.1:7860/gemini` | `/gemini/v1beta/models/{model}:generateContent` |
+
+The legacy `/v1` entry remains compatible, but OpenAI Chat and Responses can collide there because clients may append `/v1/chat/completions`. Prefer the dedicated entries above. The entry prefix only selects the connection address and model-list shape; the actual endpoint determines the downstream format, and all four input formats are converted to the platform's configured upstream protocol.
+
+**CC Switch**: for an OpenAI Responses provider, enable **Full URL mode** under Advanced Options and enter `http://127.0.0.1:7860/responses/v1/responses`. Otherwise CC Switch appends `/v1/chat/completions` to the base URL, and Keyhide can only treat the request as Chat. For an OpenAI Chat provider, use `http://127.0.0.1:7860/chat` as the base URL.
+
+#### Protocol field mapping
+
+| Capability | Anthropic Messages | OpenAI Chat | OpenAI Responses | Gemini Native |
+| --- | --- | --- | --- | --- |
+| System prompt | `system` | `system` / `developer` messages | `instructions` | `systemInstruction` |
+| Message roles | user / assistant | user / assistant / system / developer / tool | user / assistant / system / developer | user / model |
+| Text | `content[].text` | `messages[].content` | `input_text` / `output_text` | `parts[].text` |
+| Images | base64 `image` block | `image_url` data URL | `input_image` data URL | `inlineData` |
+| Tool declarations | `input_schema` | `function.parameters` | `parameters` | `functionDeclarations.parameters` |
+| Tool calls | `tool_use` | `tool_calls` | `function_call` | `functionCall` |
+| Tool results | `tool_result` | `role: tool` | `function_call_output` | `functionResponse` |
+| Usage | input / output_tokens | prompt / completion_tokens | input / output_tokens | promptTokenCount / candidatesTokenCount |
+
+Keyhide normalizes all four formats into one internal representation (system prompt, text, images, tool calls, tool results, stop reason and usage), then encodes the target protocol. Optional fields that cannot be represented are ignored safely; only semantic-breaking fields return a field-level 400.
 
 ### ⚙️ Advanced Configuration
 
@@ -362,7 +420,7 @@ const client = new OpenAI({
 | **By Model** | Strictly finds platforms that support the requested model                           |
 | **By Path**  | All requests use the default platform                                               |
 
-You can also specify a platform in the request path: `http://127.0.0.1:7860/{platformId}/v1/chat/completions`
+You can also specify a platform in the request path: `http://127.0.0.1:7860/{platformId}/chat/v1/chat/completions`. The other protocols also support `/{platformId}/responses/...`, `/{platformId}/claude/...` and `/{platformId}/gemini/...`.
 
 #### Fault Tolerance
 

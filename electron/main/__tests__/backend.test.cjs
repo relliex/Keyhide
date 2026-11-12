@@ -700,12 +700,12 @@ test('logs redact encoded query names, configured credentials and metadata befor
   assert(!JSON.stringify(f.db.getData().logs).includes(secret))
 })
 
-test('health is 1.1.0, invalid auth is local-only, and query secrets are redacted in logs', async (t) => {
+test('health is 1.1.1, invalid auth is local-only, and query secrets are redacted in logs', async (t) => {
   const f = await fixture(t)
   f.platform(await f.upstream((_call, res) => jsonResponse(res, {})))
   await f.start()
   const health = await request(f.port, { path: '/health', method: 'GET' })
-  assert.equal(JSON.parse(health.body).version, '1.1.0')
+  assert.equal(JSON.parse(health.body).version, '1.1.1')
   assert.equal((await request(f.port, { headers: { authorization: 'Bearer wrong' } })).status, 401)
   assert.equal(f.calls.length, 0)
   assert.equal((await f.json({ model: 'm' }, { path: '/v1/chat/completions?api_key=private&x=ok' })).status, 200)
@@ -860,6 +860,126 @@ test('4x4 streaming protocol matrix emits real incremental SSE in the downstream
       if (downstream === 'gemini') assert(/finishReason/.test(text))
     }
   }
+})
+
+test('dedicated /chat /responses /claude /gemini entries accept any downstream format', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream((call, res) => nonStreamUpstream('openai-responses')(call, res))
+  const platform = f.platform(url, ['responses-key'], { upstreamProtocol: 'openai-responses', models: ['gpt-6.1-sol'], name: 'CC Switch upstream' })
+  await f.start()
+
+  const responsesBody = { model: 'gpt-6.1-sol', input: 'hello', stream: false }
+  const native = await post(f, '/responses/v1/responses', responsesBody)
+  assert.equal(native.status, 200)
+  assert.equal(f.calls[0].url, '/v1/responses')
+  // 同协议入口必须原样透传 Responses 请求，不能再经过 Chat 转换。
+  assert.deepEqual(JSON.parse(f.calls[0].body.toString()), responsesBody)
+  const nativeLog = f.db.getData().logs.find((log) => log.path === '/responses/v1/responses')
+  assert.equal(nativeLog.format, 'openai-responses')
+
+  const chat = await post(f, '/chat/v1/chat/completions', { model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'hello' }], stream: false })
+  assert.equal(chat.status, 200)
+  assert.equal(f.calls[1].url, '/v1/responses')
+  const chatLog = f.db.getData().logs.find((log) => log.path === '/chat/v1/chat/completions')
+  assert.equal(chatLog.format, 'openai-chat')
+
+  const bound = await post(f, `/${platform.id}/responses/v1/responses`, responsesBody)
+  assert.equal(bound.status, 200)
+  assert.equal(f.calls[2].url, '/v1/responses')
+
+  // 入口前缀只是接入提示；实际端点格式优先，任意下游格式都自动转换到上游协议。
+  const crossChat = await post(f, '/chat/v1/responses', responsesBody)
+  assert.equal(crossChat.status, 200)
+  assert.equal(f.calls[3].url, '/v1/responses')
+  assert.deepEqual(JSON.parse(f.calls[3].body.toString()), responsesBody)
+  assert.equal(f.db.getData().logs.find((log) => log.path === '/chat/v1/responses').format, 'openai-responses')
+  const crossResponses = await post(f, '/responses/v1/chat/completions', { model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'hello' }], stream: false })
+  assert.equal(crossResponses.status, 200)
+  assert.equal(f.calls[4].url, '/v1/responses')
+  assert.equal(f.db.getData().logs.find((log) => log.path === '/responses/v1/chat/completions').format, 'openai-chat')
+
+  const chatCatalog = JSON.parse((await get(f, '/chat/v1/models')).body.toString())
+  const responsesCatalog = JSON.parse((await get(f, '/responses/v1/models')).body.toString())
+  const claudeCatalog = JSON.parse((await get(f, '/claude/v1/models?limit=100')).body.toString())
+  const geminiV1Catalog = JSON.parse((await get(f, '/gemini/v1/models?pageSize=200')).body.toString())
+  const geminiCatalog = JSON.parse((await get(f, '/gemini/v1beta/models?pageSize=200')).body.toString())
+  const rootGeminiCatalog = JSON.parse((await get(f, '/v1beta/models?pageSize=200')).body.toString())
+  assert.equal(chatCatalog.object, 'list')
+  assert.equal(responsesCatalog.object, 'list')
+  assert.equal(claudeCatalog.data[0].type, 'model')
+  assert.equal(geminiV1Catalog.models[0].name, 'models/gpt-6.1-sol')
+  assert.equal(geminiCatalog.models[0].name, 'models/gpt-6.1-sol')
+  assert.equal(rootGeminiCatalog.models[0].name, 'models/gpt-6.1-sol')
+  // 模型列表必须由 Keyhide 本地应答，带分页参数也不能落到不支持该路径的上游。
+  assert.equal(f.calls.length, 5)
+
+  // Gemini 原生 v1 与 v1beta 路径都接受，签名等不可转换内容跳过而不是 400。
+  const geminiV1Generation = await post(f, '/gemini/v1/models/gpt-6.1-sol:generateContent', { contents: [{ role: 'user', parts: [{ text: 'hi' }, { thoughtSignature: 'sig' }] }] })
+  assert.equal(geminiV1Generation.status, 200)
+  assert.equal(f.calls[f.calls.length - 1].url, '/v1/responses')
+
+  f.db.saveSettings({ enableModelAliases: true })
+  f.db.saveModelAliases({ platformId: platform.id, model: 'gpt-6.1-sol', aliases: ['public-model'], showOriginal: false })
+  const hidden = JSON.parse((await get(f, '/chat/v1/models')).body.toString())
+  assert.deepEqual(hidden.data.map((item) => item.id), ['public-model'])
+  assert.equal(JSON.parse((await get(f, '/gemini/v1beta/models')).body.toString()).models[0].name, 'models/public-model')
+})
+
+test('Anthropic inline system, developer and tool roles convert instead of failing locally', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream(nonStreamUpstream('openai-responses'))
+  f.platform(url, ['responses-key'], { upstreamProtocol: 'openai-responses', models: ['gpt-6-astra'], name: 'Responses upstream' })
+  await f.start()
+  const response = await post(f, '/claude/v1/messages', {
+    model: 'gpt-6-astra', max_tokens: 64, stream: false,
+    system: 'top-level system',
+    messages: [
+      { role: 'system', content: 'inline system' },
+      { role: 'developer', content: [{ type: 'text', text: 'inline developer' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } }] },
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'lookup', input: { q: 'x' } }] },
+      { role: 'tool', tool_call_id: 'call_1', content: 'tool output' },
+      { role: 'user', content: 'continue' }
+    ]
+  })
+  assert.equal(response.status, 200)
+  const call = f.calls[0]
+  assert.equal(call.url, '/v1/responses')
+  const body = JSON.parse(call.body.toString())
+  assert.equal(body.instructions, 'top-level system\n\ninline system\n\ninline developer')
+  assert.equal(body.input.some((item) => ['system', 'developer', 'tool'].includes(item.role)), false)
+  assert(body.input.some((item) => item.type === 'function_call_output' && item.call_id === 'call_1' && item.output === 'tool output'))
+  assert.equal(f.db.getData().logs[0].statusCode, 200)
+
+  const unknown = await post(f, '/claude/v1/messages', { model: 'gpt-6-astra', max_tokens: 64, messages: [{ role: 'critic', content: 'x' }] })
+  assert.equal(unknown.status, 400)
+  assert.match(JSON.parse(unknown.body.toString()).error.message, /critic/)
+})
+
+test('Responses input items without type, image URL objects and array tool outputs convert', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream(nonStreamUpstream('openai-chat'))
+  f.platform(url, ['chat-key'], { upstreamProtocol: 'openai-chat', models: ['m-chat'], name: 'Chat upstream' })
+  await f.start()
+  const response = await post(f, '/responses/v1/responses', {
+    model: 'm-chat', stream: false, instructions: 'top-level',
+    input: [
+      { role: 'system', content: 'inline system' },
+      { role: 'developer', content: [{ type: 'input_text', text: 'inline developer' }] },
+      { role: 'user', content: [{ type: 'input_text', text: 'hello' }, { type: 'input_image', image_url: { url: 'data:image/png;base64,AAA' } }] },
+      { role: 'assistant', content: [{ type: 'output_text', text: 'prior answer' }] },
+      { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{"q":"x"}' },
+      { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'tool result' }] }
+    ]
+  })
+  assert.equal(response.status, 200)
+  const body = JSON.parse(f.calls[0].body.toString())
+  assert.match(body.messages[0].content, /top-level/)
+  assert.match(body.messages[0].content, /inline system/)
+  assert.match(body.messages[0].content, /inline developer/)
+  assert(body.messages.some((message) => message.role === 'user' && Array.isArray(message.content) && message.content.some((part) => part.type === 'image_url')))
+  assert(body.messages.some((message) => message.role === 'assistant' && message.tool_calls?.[0]?.function?.name === 'lookup'))
+  assert(body.messages.some((message) => message.role === 'tool' && message.tool_call_id === 'call_1' && message.content === 'tool result'))
 })
 
 test('cross-protocol tool calls and tool results preserve ids and arguments', async (t) => {

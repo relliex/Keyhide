@@ -28,7 +28,7 @@ function requestStream(body: Record<string, unknown>, fallback = false): boolean
 function decodeAnthropicRequest(value: unknown, modelFromPath: string): IRRequest {
   const body = asRecord(value, 'body')
   const system: string[] = []
-  if (body.system !== undefined) {
+  if (body.system !== undefined && body.system !== null) {
     if (typeof body.system === 'string') system.push(body.system)
     else for (const block of asArray(body.system, 'system')) {
       const item = asRecord(block, 'system')
@@ -40,7 +40,17 @@ function decodeAnthropicRequest(value: unknown, modelFromPath: string): IRReques
   for (const raw of asArray(body.messages, 'messages')) {
     const message = asRecord(raw, 'messages')
     const role = message.role
-    if (role !== 'user' && role !== 'assistant') throw new ProtocolConversionError('messages.role', '只支持 user/assistant 角色')
+    if (role === 'system' || role === 'developer') {
+      system.push(...systemText(message.content, 'messages.content'))
+      continue
+    }
+    if (role === 'tool' || role === 'function') {
+      const toolCallId = optionalString(message.tool_call_id, 'messages.tool_call_id')
+      if (!toolCallId) throw new ProtocolConversionError('messages.tool_call_id', '工具结果缺少 tool_call_id')
+      messages.push({ role: 'user', parts: [{ type: 'tool_result', toolCallId, content: resultContent(message.content, 'messages.content') }] })
+      continue
+    }
+    if (role !== 'user' && role !== 'assistant') throw new ProtocolConversionError('messages.role', `只支持 user/assistant 角色，收到 ${String(role)}`)
     messages.push({ role, parts: anthropicContent(message.content) })
   }
   const tools = anthropicTools(body.tools)
@@ -53,6 +63,19 @@ function decodeAnthropicRequest(value: unknown, modelFromPath: string): IRReques
     topK: optionalNumber(body.top_k, 'top_k'),
     stop: stopSequences(body.stop_sequences)
   }
+}
+
+/** system/developer 消息中的可见文本并入顶层 system，忽略无法表达的非文本块。 */
+function systemText(value: unknown, field: string): string[] {
+  if (typeof value === 'string') return [value]
+  const texts: string[] = []
+  for (const raw of asArray(value, field)) {
+    const block = asRecord(raw, field)
+    if (block.type !== 'text') continue
+    if (typeof block.text !== 'string') throw new ProtocolConversionError(`${field}.text`, '必须是字符串')
+    texts.push(block.text)
+  }
+  return texts
 }
 
 /** 助手历史中的图片在多数目标协议中无法表达；保留文字/工具调用，避免整个请求失败。 */
@@ -99,6 +122,7 @@ function anthropicContent(value: unknown): IRPart[] {
 }
 
 function resultContent(value: unknown, field: string): IRContent[] {
+  if (value === undefined || value === null) return []
   if (typeof value === 'string') return [{ type: 'text', text: value }]
   const parts: IRContent[] = []
   for (const raw of asArray(value, field)) {
@@ -114,7 +138,7 @@ function resultContent(value: unknown, field: string): IRContent[] {
 }
 
 function anthropicTools(value: unknown): IRTool[] {
-  if (value === undefined) return []
+  if (value === undefined || value === null) return []
   const tools: IRTool[] = []
   for (const raw of asArray(value, 'tools')) {
     const tool = asRecord(raw, 'tools')
@@ -150,10 +174,10 @@ function stopSequences(value: unknown): string[] | undefined {
 
 function decodeChatRequest(value: unknown, modelFromPath: string): IRRequest {
   const body = asRecord(value, 'body')
-  if (body.n !== undefined && body.n !== 1) throw new ProtocolConversionError('n', '跨协议只支持单个候选结果')
-  if (body.audio !== undefined || body.modalities !== undefined) throw new ProtocolConversionError('body', '跨协议无法传递音频或多种模态输出')
-  if (body.response_format !== undefined) throw new ProtocolConversionError('response_format', '跨协议无法保证结构化输出约束')
-  if (body.web_search_options !== undefined) throw new ProtocolConversionError('web_search_options', '跨协议无法传递供应商搜索工具')
+  if (body.n !== undefined && body.n !== null && body.n !== 1) throw new ProtocolConversionError('n', '跨协议只支持单个候选结果')
+  if ((body.audio !== undefined && body.audio !== null) || (body.modalities !== undefined && body.modalities !== null)) throw new ProtocolConversionError('body', '跨协议无法传递音频或多种模态输出')
+  if (body.response_format !== undefined && body.response_format !== null) throw new ProtocolConversionError('response_format', '跨协议无法保证结构化输出约束')
+  if (body.web_search_options !== undefined && body.web_search_options !== null) throw new ProtocolConversionError('web_search_options', '跨协议无法传递供应商搜索工具')
   const system: string[] = []
   const messages: IRMessage[] = []
   let lastAssistant: IRMessage | null = null
@@ -214,9 +238,9 @@ function chatContent(value: unknown, field: string, allowImages: boolean): IRPar
       parts.push({ type: 'text', text: part.text })
     } else if (part.type === 'image_url') {
       if (!allowImages) throw new ProtocolConversionError(field, '该角色不支持图片内容')
-      const image = asRecord(part.image_url, `${field}.image_url`)
-      if (typeof image.url !== 'string') throw new ProtocolConversionError(`${field}.image_url.url`, '缺少图片地址')
-      const decoded = parseDataUrl(image.url, `${field}.image_url`)
+      const url = typeof part.image_url === 'string' ? part.image_url : asRecord(part.image_url, `${field}.image_url`).url
+      if (typeof url !== 'string') throw new ProtocolConversionError(`${field}.image_url.url`, '缺少图片地址')
+      const decoded = parseDataUrl(url, `${field}.image_url`)
       parts.push({ type: 'image', mediaType: decoded.mediaType, data: decoded.data })
     } else if (part.type === 'refusal' && typeof part.refusal === 'string') {
       parts.push({ type: 'text', text: part.refusal })
@@ -228,7 +252,7 @@ function chatContent(value: unknown, field: string, allowImages: boolean): IRPar
 }
 
 function chatTools(value: unknown): IRTool[] {
-  if (value === undefined) return []
+  if (value === undefined || value === null) return []
   const tools: IRTool[] = []
   for (const raw of asArray(value, 'tools')) {
     const tool = asRecord(raw, 'tools')
@@ -259,23 +283,25 @@ function chatToolChoice(value: unknown): IRToolChoice | undefined {
 
 function decodeResponsesRequest(value: unknown, modelFromPath: string): IRRequest {
   const body = asRecord(value, 'body')
-  if (body.previous_response_id !== undefined) throw new ProtocolConversionError('previous_response_id', '跨协议不支持服务端会话续接')
+  if (body.previous_response_id !== undefined && body.previous_response_id !== null) throw new ProtocolConversionError('previous_response_id', '跨协议不支持服务端会话续接')
   if (body.background === true) throw new ProtocolConversionError('background', '跨协议不支持后台任务')
-  if (body.conversation !== undefined) throw new ProtocolConversionError('conversation', '跨协议不支持服务端会话对象')
-  if (body.text !== undefined) {
+  if (body.conversation !== undefined && body.conversation !== null) throw new ProtocolConversionError('conversation', '跨协议不支持服务端会话对象')
+  if (body.text !== undefined && body.text !== null) {
     const text = asRecord(body.text, 'text')
-    if (text.format !== undefined) throw new ProtocolConversionError('text.format', '跨协议无法保证结构化输出约束')
+    if (text.format !== undefined && text.format !== null) throw new ProtocolConversionError('text.format', '跨协议无法保证结构化输出约束')
   }
   const system: string[] = []
   if (typeof body.instructions === 'string') system.push(body.instructions)
-  else if (body.instructions !== undefined) throw new ProtocolConversionError('instructions', '必须是字符串')
+  else if (body.instructions !== undefined && body.instructions !== null) throw new ProtocolConversionError('instructions', '必须是字符串')
   const messages: IRMessage[] = []
   if (typeof body.input === 'string') {
     messages.push({ role: 'user', parts: [{ type: 'text', text: body.input }] })
-  } else {
+  } else if (body.input !== undefined && body.input !== null) {
     for (const raw of asArray(body.input, 'input')) {
       const item = asRecord(raw, 'input')
-      if (item.type === 'message') {
+      // EasyInputMessage 的 type 是可选的；真实客户端常直接发送 { role, content }。
+      const itemType = item.type === undefined ? 'message' : item.type
+      if (itemType === 'message') {
         const role = item.role
         if (role === 'system' || role === 'developer') {
           for (const part of responsesContent(item.content, 'input.content', true)) if (part.type === 'text') system.push(part.text)
@@ -283,19 +309,18 @@ function decodeResponsesRequest(value: unknown, modelFromPath: string): IRReques
         }
         if (role !== 'user' && role !== 'assistant') throw new ProtocolConversionError('input.role', `不支持的角色 ${String(role)}`)
         messages.push({ role, parts: responsesContent(item.content, 'input.content', true) })
-      } else if (item.type === 'reasoning') {
-        // 旧 Responses 推理项不参与可见对话，跨协议时忽略。
+      } else if (itemType === 'reasoning' || itemType === 'item_reference' || itemType === 'compaction' || itemType === 'compaction_summary') {
+        // 推理、服务端引用与压缩摘要依赖 Responses 服务端状态，跨协议无法解析，跳过即可。
         continue
-      } else if (item.type === 'function_call') {
+      } else if (itemType === 'function_call') {
         const callId = optionalString(item.call_id, 'input.call_id')
         const name = optionalString(item.name, 'input.name')
         if (!callId || !name) throw new ProtocolConversionError('input.function_call', '缺少 call_id 或 name')
         messages.push({ role: 'assistant', parts: [{ type: 'tool_call', id: callId, name, arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}) }] })
-      } else if (item.type === 'function_call_output') {
+      } else if (itemType === 'function_call_output') {
         const callId = optionalString(item.call_id, 'input.call_id')
         if (!callId) throw new ProtocolConversionError('input.function_call_output', '缺少 call_id')
-        if (typeof item.output !== 'string') throw new ProtocolConversionError('input.function_call_output.output', '只支持文本输出')
-        messages.push({ role: 'user', parts: [{ type: 'tool_result', toolCallId: callId, content: [{ type: 'text', text: item.output }] }] })
+        messages.push({ role: 'user', parts: [{ type: 'tool_result', toolCallId: callId, content: [{ type: 'text', text: responsesOutputText(item.output) }] }] })
       } else {
         throw new ProtocolConversionError('input.type', `无法转换的输入项 ${String(item.type)}`)
       }
@@ -322,8 +347,11 @@ function responsesContent(value: unknown, field: string, allowImages: boolean): 
       parts.push({ type: 'text', text: part.text })
     } else if (part.type === 'input_image') {
       if (!allowImages) throw new ProtocolConversionError(field, '该角色不支持图片内容')
-      if (typeof part.image_url !== 'string') throw new ProtocolConversionError(`${field}.image_url`, '只支持 data URL 图片')
-      const decoded = parseDataUrl(part.image_url, `${field}.image_url`)
+      const url = typeof part.image_url === 'string' ? part.image_url
+        : part.image_url && typeof part.image_url === 'object' && typeof (part.image_url as Record<string, unknown>).url === 'string' ? (part.image_url as Record<string, unknown>).url as string
+          : undefined
+      if (!url) throw new ProtocolConversionError(`${field}.image_url`, '只支持 data URL 图片')
+      const decoded = parseDataUrl(url, `${field}.image_url`)
       parts.push({ type: 'image', mediaType: decoded.mediaType, data: decoded.data })
     } else {
       throw new ProtocolConversionError(`${field}.type`, `无法转换的内容类型 ${String(part.type)}`)
@@ -332,8 +360,22 @@ function responsesContent(value: unknown, field: string, allowImages: boolean): 
   return parts
 }
 
+/** Responses 工具输出可以是字符串或内容块数组；非文本块无法跨协议表达，只保留文本。 */
+function responsesOutputText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === undefined || value === null) return ''
+  if (Array.isArray(value)) {
+    return value.map((raw) => {
+      if (typeof raw === 'string') return raw
+      const part = asRecord(raw, 'input.function_call_output.output')
+      return typeof part.text === 'string' ? part.text : ''
+    }).join('')
+  }
+  return JSON.stringify(value)
+}
+
 function responsesTools(value: unknown): IRTool[] {
-  if (value === undefined) return []
+  if (value === undefined || value === null) return []
   const tools: IRTool[] = []
   for (const raw of asArray(value, 'tools')) {
     const tool = asRecord(raw, 'tools')
@@ -362,14 +404,14 @@ function responsesToolChoice(value: unknown): IRToolChoice | undefined {
 
 function decodeGeminiRequest(value: unknown, modelFromPath: string): IRRequest {
   const body = asRecord(value, 'body')
-  if (body.cachedContent !== undefined) throw new ProtocolConversionError('cachedContent', '跨协议不支持缓存内容引用')
-  if (body.generationConfig !== undefined) {
+  if (body.cachedContent !== undefined && body.cachedContent !== null) throw new ProtocolConversionError('cachedContent', '跨协议不支持缓存内容引用')
+  if (body.generationConfig !== undefined && body.generationConfig !== null) {
     const config = asRecord(body.generationConfig, 'generationConfig')
     if (config.candidateCount !== undefined && config.candidateCount !== 1) throw new ProtocolConversionError('generationConfig.candidateCount', '跨协议只支持单个候选结果')
-    if (config.responseMimeType !== undefined || config.responseSchema !== undefined) throw new ProtocolConversionError('generationConfig', '跨协议无法保证结构化输出约束')
+    if ((config.responseMimeType !== undefined && config.responseMimeType !== null) || (config.responseSchema !== undefined && config.responseSchema !== null)) throw new ProtocolConversionError('generationConfig', '跨协议无法保证结构化输出约束')
   }
   const system: string[] = []
-  if (body.systemInstruction !== undefined) {
+  if (body.systemInstruction !== undefined && body.systemInstruction !== null) {
     const instruction = asRecord(body.systemInstruction, 'systemInstruction')
     for (const part of geminiParts(instruction.parts, 'systemInstruction.parts', true)) if (part.type === 'text') system.push(part.text)
   }
@@ -405,7 +447,8 @@ function decodeGeminiRequest(value: unknown, modelFromPath: string): IRRequest {
         const text = result.response === undefined ? '' : typeof result.response === 'string' ? result.response : JSON.stringify(result.response)
         parts.push({ type: 'tool_result', toolCallId: callIds.get(name) || name, name, content: [{ type: 'text', text }] })
       } else if (part.thought === true || part.thoughtSignature !== undefined) {
-        throw new ProtocolConversionError('contents.parts', '跨协议无法传递思考签名')
+        // 思考内容与签名依赖 Gemini 服务端状态，跨协议时跳过而不是中断整个请求。
+        continue
       } else if (part.fileData !== undefined || part.executableCode !== undefined || part.codeExecutionResult !== undefined) {
         throw new ProtocolConversionError('contents.parts', '跨协议无法传递文件、代码执行或供应商内置内容')
       } else {
@@ -414,7 +457,7 @@ function decodeGeminiRequest(value: unknown, modelFromPath: string): IRRequest {
     }
     messages.push({ role: role === 'model' ? 'assistant' : 'user', parts })
   }
-  const config = body.generationConfig === undefined ? {} : asRecord(body.generationConfig, 'generationConfig')
+  const config = body.generationConfig === undefined || body.generationConfig === null ? {} : asRecord(body.generationConfig, 'generationConfig')
   return {
     model: requestModel(body, modelFromPath), system, messages: dropAssistantImages(messages),
     tools: geminiTools(body.tools), toolChoice: geminiToolChoice(body.toolConfig),
@@ -446,11 +489,11 @@ function geminiParts(value: unknown, field: string, allowImages: boolean): IRPar
 }
 
 function geminiTools(value: unknown): IRTool[] {
-  if (value === undefined) return []
+  if (value === undefined || value === null) return []
   const tools: IRTool[] = []
   for (const raw of asArray(value, 'tools')) {
     const tool = asRecord(raw, 'tools')
-    if (tool.functionDeclarations === undefined) throw new ProtocolConversionError('tools', '跨协议只支持函数工具声明')
+    if (tool.functionDeclarations === undefined || tool.functionDeclarations === null) throw new ProtocolConversionError('tools', '跨协议只支持函数工具声明')
     for (const rawFn of asArray(tool.functionDeclarations, 'tools.functionDeclarations')) {
       const fn = asRecord(rawFn, 'functionDeclarations')
       const name = optionalString(fn.name, 'functionDeclarations.name')
@@ -525,9 +568,9 @@ function anthropicBlocks(message: IRMessage, allowImages = true): unknown[] {
     } else if (part.type === 'tool_call') {
       blocks.push({ type: 'tool_use', id: part.id, name: part.name, input: parseJsonValue(part.arguments, 'tool_call.arguments') })
     } else {
-      const content = part.content.length === 1 && part.content[0].type === 'text'
-        ? part.content[0].text
-        : part.content.map((item) => item.type === 'text' ? { type: 'text', text: item.text } : { type: 'image', source: { type: 'base64', media_type: item.mediaType, data: item.data } })
+      const content = !part.content.length ? ''
+        : part.content.length === 1 && part.content[0].type === 'text' ? part.content[0].text
+          : part.content.map((item) => item.type === 'text' ? { type: 'text', text: item.text } : { type: 'image', source: { type: 'base64', media_type: item.mediaType, data: item.data } })
       blocks.push({ type: 'tool_result', tool_use_id: part.toolCallId, content })
     }
   }

@@ -8,7 +8,7 @@ import type { RequestLog, UpstreamPlatform, UpstreamKey, ApiProtocol, LogProtoco
 import { loadData, addLog, updatePlatformModels, setProxyRunning, setProxyStarting, flushData } from './database'
 import { validateId, validateModels } from './config-validation'
 import { selectUpstream, selectKey, markKeySuccess, markKeyError, recordPartialUsage, getAllAvailableModels, selectionIdentity, previewRoute, type RoutePreview, type SelectionResult } from './upstream/manager'
-import { BACKEND_VERSION, buildUpstreamHeaders, buildUpstreamUrl, splitProxyPath, stripClientCredentialQuery, responseHeaders, openUpstream, collectResponse, canRetry, retryAfterMilliseconds, hasQuotaError, UpstreamTimeoutError, ClientAbortError } from './upstream/http'
+import { BACKEND_VERSION, buildUpstreamHeaders, buildUpstreamUrl, splitProxyPath, stripClientCredentialQuery, responseHeaders, openUpstream, collectResponse, canRetry, retryAfterMilliseconds, hasQuotaError, UpstreamTimeoutError, ClientAbortError, type SplitProxyPath } from './upstream/http'
 import { requestMetadata, UsageTracker, type TokenUsage } from './upstream/usage'
 import { detectGenerationProtocol, geminiModelAction, retargetSameProtocolPath, targetGenerationPath, PROTOCOL_LABELS } from '../shared/protocols'
 import { decodeRequest, encodeRequest, decodeResponse, encodeResponse, decodeError, encodeErrorBody, pipeConvertedStream, aggregateStream, ProtocolConversionError, usageTotal, type IRRequest, type IRResponse, type IRUsage, type IRStreamEvent } from './protocols/index'
@@ -113,7 +113,8 @@ export function previewProxyRoute(input: { model: string; path: string; format?:
   }
   try {
     const path = splitProxyPath(input.path)
-    const downstream = detectGenerationProtocol(path.upstreamPath.split('?')[0])
+    const detected = detectGenerationProtocol(path.upstreamPath.split('?')[0])
+    const downstream = detected || path.namespaceProtocol
     const model = input.model || requestMetadata(null, '', path.upstreamPath).model
     return previewRoute(model, path.platformId, downstream || undefined)
   } catch (error) {
@@ -212,11 +213,19 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
   const start = Date.now()
   const data = loadData()
   const incomingPath = stripClientCredentialQuery(req.url)
-  const path = splitProxyPath(incomingPath)
-  const downstream = responseProtocolFor(path.upstreamPath)
-  const format: LogProtocol = downstream || requestFormat(path.upstreamPath)
   const body = Buffer.isBuffer(req.body) ? req.body : null
+  let path: SplitProxyPath
+  try { path = splitProxyPath(incomingPath) }
+  catch (error) {
+    const message = redactError(error)
+    reply.code(400).send(encodeErrorBody('openai-chat', 400, { message, type: 'invalid_request_error' }))
+    logRequest(req, null, '', 'openai-chat', 400, start, false, message)
+    return
+  }
   const metadata = requestMetadata(body, String(req.headers['content-type'] || ''), path.upstreamPath)
+  const downstream = responseProtocolFor(path.upstreamPath)
+  // 实际端点格式优先于入口前缀：入口只是接入提示，任意下游格式都应能自动转换到上游协议。
+  const format: LogProtocol = downstream || path.namespaceProtocol || requestFormat(path.upstreamPath)
   const controller = new AbortController()
   let upstreamFailed = false
   let stream = metadata.stream
@@ -310,10 +319,10 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
             let errorBody: Buffer = Buffer.alloc(0)
             try { errorBody = await collectWithTimeout(response, ERROR_CAPTURE_LIMIT, remainingTime()) } catch { response.destroy() }
             finally { upstream.release() }
-            reportedError = `HTTP ${statusCode}`
             let decodedBody = errorBody
             try { decodedBody = decodeModelResponse(errorBody, response.headers['content-encoding']) } catch { /* 保留原始错误正文 */ }
             const decoded = decodeError(upstreamProtocol, statusCode, decodedBody, upstreamContentType)
+            reportedError = decoded.message ? `HTTP ${statusCode}: ${decoded.message}` : `HTTP ${statusCode}`
             const payload = encodeErrorBody(downstream, statusCode, decoded)
             writeHead(reply, statusCode, convertedHeaders(response.headers, 'json'))
             reply.raw.end(JSON.stringify(payload))
@@ -501,26 +510,31 @@ function createServer(): FastifyInstance {
       logRequest(req, null, '', 'openai-chat', 401, Date.now(), false, 'Invalid API key')
     }
   })
-  const aliasesEnabled = (): boolean => loadData().settings.enableModelAliases
-  const listRoute = (gemini: boolean, prefix?: string) => async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+  type ModelListKind = 'openai' | 'anthropic' | 'gemini' | 'auto'
+  const listRoute = (kind: ModelListKind, prefix?: string) => async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const models = prefix ? getAllAvailableModels(prefix) : modelList()
-    // 开启别名后必须使用本地目录（即使为空），避免 query/分页/透传分支泄露真实名称。
-    if (aliasesEnabled() || (models.length && !req.url.includes('?') && loadData().settings.routeMode !== 'by-path')) {
-      // Anthropic SDK 会发送 anthropic-version；按它的列表结构返回，OpenAI 客户端仍得到 object:list。
-      const anthropic = !gemini && typeof req.headers['anthropic-version'] === 'string'
-      reply.send(gemini ? geminiModelList(models) : anthropic ? anthropicModelList(models) : openAIModelList(models))
-    } else await handleProxy(req, reply)
+    // 模型目录始终由 Keyhide 返回，忽略分页/查询参数，避免不同上游协议在模型列表路径上返回 404。
+    const actual = kind === 'auto' ? (typeof req.headers['anthropic-version'] === 'string' ? 'anthropic' : 'openai') : kind
+    reply.send(actual === 'gemini' ? geminiModelList(models) : actual === 'anthropic' ? anthropicModelList(models) : openAIModelList(models))
   }
-  app.get('/v1/models', listRoute(false))
-  app.get('/v1beta/models', listRoute(true))
-  app.get('/:platformId/v1/models', async (req, reply) => {
-    const platformId = splitProxyPath(stripClientCredentialQuery(req.url)).platformId
-    await listRoute(false, platformId)(req, reply)
-  })
-  app.get('/:platformId/v1beta/models', async (req, reply) => {
-    const platformId = splitProxyPath(stripClientCredentialQuery(req.url)).platformId
-    await listRoute(true, platformId)(req, reply)
-  })
+  const platformListRoute = (kind: ModelListKind) => async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const platformId = (req.params as { platformId?: string }).platformId
+    await listRoute(kind, platformId)(req, reply)
+  }
+  app.get('/v1/models', listRoute('auto'))
+  app.get('/v1beta/models', listRoute('gemini'))
+  app.get('/:platformId/v1/models', platformListRoute('auto'))
+  app.get('/:platformId/v1beta/models', platformListRoute('gemini'))
+  app.get('/chat/v1/models', listRoute('openai'))
+  app.get('/responses/v1/models', listRoute('openai'))
+  app.get('/claude/v1/models', listRoute('anthropic'))
+  app.get('/gemini/v1/models', listRoute('gemini'))
+  app.get('/gemini/v1beta/models', listRoute('gemini'))
+  app.get('/:platformId/chat/v1/models', platformListRoute('openai'))
+  app.get('/:platformId/responses/v1/models', platformListRoute('openai'))
+  app.get('/:platformId/claude/v1/models', platformListRoute('anthropic'))
+  app.get('/:platformId/gemini/v1/models', platformListRoute('gemini'))
+  app.get('/:platformId/gemini/v1beta/models', platformListRoute('gemini'))
   app.all('/v1', handleProxy)
   app.all('/v1/*', handleProxy)
   app.all('/v1beta', handleProxy)
@@ -529,6 +543,12 @@ function createServer(): FastifyInstance {
   app.all('/:platformId/v1/*', handleProxy)
   app.all('/:platformId/v1beta', handleProxy)
   app.all('/:platformId/v1beta/*', handleProxy)
+  for (const prefix of ['chat', 'responses', 'claude', 'gemini']) {
+    app.all(`/${prefix}`, handleProxy)
+    app.all(`/${prefix}/*`, handleProxy)
+    app.all(`/:platformId/${prefix}`, handleProxy)
+    app.all(`/:platformId/${prefix}/*`, handleProxy)
+  }
   app.get('/health', async (_req, reply) => reply.send({ status: 'ok', service: 'keyhide', version: BACKEND_VERSION }))
   app.setErrorHandler((error, _req, reply) => {
     const code = error && typeof error === 'object' && 'statusCode' in error ? error.statusCode : undefined

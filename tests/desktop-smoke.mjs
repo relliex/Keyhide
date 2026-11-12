@@ -168,13 +168,21 @@ try {
     await page.getByText('代理配置已保存', { exact: true }).waitFor()
     assert.equal((await savedData()).proxy.port, proxyPort)
   })
+  await check('Proxy page exposes four independent SDK entry addresses and CC Switch guidance', async () => {
+    const base = `http://127.0.0.1:${proxyPort}`
+    assert.equal(await page.getByText(`${base}/chat/v1`, { exact: true }).count(), 1)
+    assert.equal(await page.getByText(`${base}/responses/v1`, { exact: true }).count(), 1)
+    assert.equal(await page.getByText(`${base}/claude`, { exact: true }).count(), 1)
+    assert.equal(await page.getByText(`${base}/gemini`, { exact: true }).count(), 1)
+    await page.getByText('CC Switch：OpenAI Responses 供应商', { exact: false }).waitFor()
+  })
   await check('Proxy starts through UI and enforces local authentication', async () => {
     await page.getByRole('button', { name: '启动服务', exact: true }).click()
     await page.getByRole('button', { name: '停止服务', exact: true }).waitFor()
-    const unauthorized = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'test-chat-model', messages: [] }) })
+    const unauthorized = await fetch(`http://127.0.0.1:${proxyPort}/chat/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'test-chat-model', messages: [] }) })
     assert.equal(unauthorized.status, 401)
     const data = await savedData()
-    const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions?desktop=1`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.proxy.maskedApiKey}` }, body: JSON.stringify({ model: 'test-chat-model', messages: [{ role: 'user', content: 'local test only' }] }) })
+    const response = await fetch(`http://127.0.0.1:${proxyPort}/chat/v1/chat/completions?desktop=1`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.proxy.maskedApiKey}` }, body: JSON.stringify({ model: 'test-chat-model', messages: [{ role: 'user', content: 'local test only' }] }) })
     assert.equal(response.status, 200)
     assert.equal(response.headers.get('x-request-id'), 'keyhide-desktop-smoke')
     assert.equal((await response.json()).usage.total_tokens, 16)
@@ -184,7 +192,7 @@ try {
   await check('Alias request routes to the real upstream model and logs both identities', async () => {
     const data = await savedData()
     const before = upstreamRequests.length
-    const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.proxy.maskedApiKey}` }, body: JSON.stringify({ model: 'public-model', messages: [{ role: 'user', content: 'alias test' }] }) })
+    const response = await fetch(`http://127.0.0.1:${proxyPort}/chat/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.proxy.maskedApiKey}` }, body: JSON.stringify({ model: 'public-model', messages: [{ role: 'user', content: 'alias test' }] }) })
     assert.equal(response.status, 200)
     await response.text()
     assert.equal(upstreamRequests.length, before + 1)
@@ -196,7 +204,7 @@ try {
   await check('Cooldown expiry automatically restores model actions without a successful request', async () => {
     const data = await savedData()
     rateLimited = true
-    const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.proxy.maskedApiKey}` }, body: JSON.stringify({ model: 'test-chat-model', messages: [] }) })
+    const response = await fetch(`http://127.0.0.1:${proxyPort}/chat/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.proxy.maskedApiKey}` }, body: JSON.stringify({ model: 'test-chat-model', messages: [] }) })
     assert.equal(response.status, 429)
     await response.text()
     rateLimited = false
@@ -316,7 +324,7 @@ try {
     await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setBounds({ width: 1280, height: 860 }) })
   })
   await check('Desktop workspace screenshot is non-blank and correct version', async () => {
-    assert((await page.locator('body').innerText()).includes('1.1.0'))
+    assert((await page.locator('body').innerText()).includes('1.1.1'))
     await page.screenshot({ path: join(screenshots, packaged ? `keyhide-${packageLabel}-workspace.png` : 'keyhide-workspace.png') })
     const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content')
     assert(!csp.includes('unsafe-eval'))
