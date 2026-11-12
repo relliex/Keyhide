@@ -217,7 +217,11 @@ async function* decodeChatStream(source: AsyncIterable<Buffer | string>): AsyncG
     if (typeof body.model === 'string') model = body.model
     if (body.usage && typeof body.usage === 'object') {
       const value = body.usage as Record<string, unknown>
-      usage.input = number(value.prompt_tokens) ?? usage.input
+      const prompt = number(value.prompt_tokens)
+      const details = value.prompt_tokens_details && typeof value.prompt_tokens_details === 'object' ? value.prompt_tokens_details as Record<string, unknown> : {}
+      const cached = number(details.cached_tokens) || 0
+      if (prompt !== undefined) usage.input = Math.max(0, prompt - cached)
+      if (cached) usage.cacheRead = cached
       usage.output = number(value.completion_tokens) ?? usage.output
     }
     const choices = Array.isArray(body.choices) ? body.choices : []
@@ -558,8 +562,17 @@ function anthropicEncoder(fallbackModel: string): StreamEncoder {
       if (event.type === 'tool_end') return [frame('content_block_stop', { type: 'content_block_stop', index: blockIndex(event.index) })]
       if (event.type === 'finish') {
         finished = true
+        // OpenAI 等上游的 usage 只在流末尾到达，message_start 里还是 0；
+        // 按 Anthropic 惯例在 message_delta 补发累计 usage，客户端才能统计上下文占用并触发自动压缩。
+        const input = event.usage.input || inputTokens
+        const read = event.usage.cacheRead ?? cacheRead
+        const write = event.usage.cacheWrite ?? cacheWrite
         return [
-          frame('message_delta', { type: 'message_delta', delta: { stop_reason: stopReasonToAnthropic(event.stopReason), stop_sequence: null }, usage: { output_tokens: event.usage.output } }),
+          frame('message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: stopReasonToAnthropic(event.stopReason), stop_sequence: null },
+            usage: { input_tokens: input, output_tokens: event.usage.output, ...(read ? { cache_read_input_tokens: read } : {}), ...(write ? { cache_creation_input_tokens: write } : {}) }
+          }),
           frame('message_stop', { type: 'message_stop' })
         ]
       }
@@ -602,7 +615,8 @@ function chatEncoder(fallbackModel: string): StreamEncoder {
       if (event.type === 'finish') {
         finished = true
         const prompt = (event.usage.input || 0) + (event.usage.cacheRead || 0) + (event.usage.cacheWrite || 0)
-        return [chunk({}, stopReasonToChat(event.stopReason), { prompt_tokens: prompt, completion_tokens: event.usage.output, total_tokens: prompt + event.usage.output }), 'data: [DONE]\n\n']
+        const usage = { prompt_tokens: prompt, completion_tokens: event.usage.output, total_tokens: prompt + event.usage.output, ...(event.usage.cacheRead ? { prompt_tokens_details: { cached_tokens: event.usage.cacheRead } } : {}) }
+        return [chunk({}, stopReasonToChat(event.stopReason), usage), 'data: [DONE]\n\n']
       }
       if (event.type === 'error') { finished = true; return [dataFrame({ error: { message: event.message, type: 'upstream_error' } })] }
       return []
@@ -689,7 +703,7 @@ function responsesEncoder(fallbackModel: string): StreamEncoder {
         const response = {
           id, object: 'response', created_at: created, status, model, output: completedItems,
           ...(status === 'incomplete' ? { incomplete_details: { reason: event.stopReason === 'content_filter' ? 'content_filter' : 'max_output_tokens' } } : {}),
-          usage: { input_tokens: prompt, output_tokens: event.usage.output, total_tokens: prompt + event.usage.output }
+          usage: { input_tokens: prompt, output_tokens: event.usage.output, total_tokens: prompt + event.usage.output, ...(event.usage.cacheRead ? { input_tokens_details: { cached_tokens: event.usage.cacheRead } } : {}), ...(event.usage.reasoning ? { output_tokens_details: { reasoning_tokens: event.usage.reasoning } } : {}) }
         }
         return [frame(status === 'incomplete' ? 'response.incomplete' : 'response.completed', { type: status === 'incomplete' ? 'response.incomplete' : 'response.completed', response })]
       }
@@ -702,28 +716,30 @@ function responsesEncoder(fallbackModel: string): StreamEncoder {
 
 function geminiEncoder(): StreamEncoder {
   let finished = false
-  let pendingTool: { name: string; args: string } | null = null
+  // OpenAI 上游的并行工具调用会先全部 tool_start 再逐个 tool_end，必须按索引分别累积。
+  const pendingTools = new Map<number, { name: string; args: string }>()
   const usage = emptyUsage()
   const content = (parts: Record<string, unknown>[], finishReason?: string): Record<string, unknown> => ({
     candidates: [{ content: { role: 'model', parts }, index: 0, ...(finishReason ? { finishReason } : {}) }],
-    ...(finishReason ? { usageMetadata: { promptTokenCount: (usage.input || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0), candidatesTokenCount: usage.output, totalTokenCount: (usage.input || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0) + usage.output } } : {})
+    ...(finishReason ? { usageMetadata: { promptTokenCount: (usage.input || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0), candidatesTokenCount: usage.output, totalTokenCount: (usage.input || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0) + usage.output, ...(usage.cacheRead ? { cachedContentTokenCount: usage.cacheRead } : {}), ...(usage.reasoning ? { thoughtsTokenCount: usage.reasoning } : {}) } } : {})
   })
   return {
     push(event) {
       if (event.type === 'text_delta') { return [dataFrame(content([{ text: event.text }]))] }
-      if (event.type === 'tool_start') { pendingTool = { name: event.name, args: '' }; return [] }
-      if (event.type === 'tool_args_delta') { if (pendingTool) pendingTool.args += event.delta; return [] }
+      if (event.type === 'tool_start') { pendingTools.set(event.index, { name: event.name, args: '' }); return [] }
+      if (event.type === 'tool_args_delta') { const tool = pendingTools.get(event.index); if (tool) tool.args += event.delta; return [] }
       if (event.type === 'tool_end') {
-        if (!pendingTool) return []
+        const tool = pendingTools.get(event.index)
+        if (!tool) return []
+        pendingTools.delete(event.index)
         let args: unknown = {}
-        try { args = pendingTool.args ? JSON.parse(pendingTool.args) : {} } catch { args = {} }
-        const frameValue = content([{ functionCall: { name: pendingTool.name, args } }])
-        pendingTool = null
-        return [dataFrame(frameValue)]
+        try { args = tool.args ? JSON.parse(tool.args) : {} } catch { args = {} }
+        return [dataFrame(content([{ functionCall: { name: tool.name, args } }]))]
       }
       if (event.type === 'finish') {
         usage.input = event.usage.input; usage.output = event.usage.output
         usage.cacheRead = event.usage.cacheRead; usage.cacheWrite = event.usage.cacheWrite
+        usage.reasoning = event.usage.reasoning
         finished = true
         return [dataFrame(content([], stopReasonToGemini(event.stopReason)))]
       }

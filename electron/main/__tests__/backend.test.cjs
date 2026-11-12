@@ -700,12 +700,12 @@ test('logs redact encoded query names, configured credentials and metadata befor
   assert(!JSON.stringify(f.db.getData().logs).includes(secret))
 })
 
-test('health is 1.1.1, invalid auth is local-only, and query secrets are redacted in logs', async (t) => {
+test('health is 1.1.2, invalid auth is local-only, and query secrets are redacted in logs', async (t) => {
   const f = await fixture(t)
   f.platform(await f.upstream((_call, res) => jsonResponse(res, {})))
   await f.start()
   const health = await request(f.port, { path: '/health', method: 'GET' })
-  assert.equal(JSON.parse(health.body).version, '1.1.1')
+  assert.equal(JSON.parse(health.body).version, '1.1.2')
   assert.equal((await request(f.port, { headers: { authorization: 'Bearer wrong' } })).status, 401)
   assert.equal(f.calls.length, 0)
   assert.equal((await f.json({ model: 'm' }, { path: '/v1/chat/completions?api_key=private&x=ok' })).status, 200)
@@ -854,7 +854,19 @@ test('4x4 streaming protocol matrix emits real incremental SSE in the downstream
       assert.match(String(result.headers['content-type']), /text\/event-stream/i)
       assert.equal(sseText(downstream, result.body), 'hello', `${downstream} ← ${upstream} stream text`)
       const text = result.body.toString()
-      if (downstream === 'anthropic') assert(/message_stop/.test(text))
+      if (downstream === 'anthropic') {
+        assert(/message_stop/.test(text))
+        const frames = text.split('\n\n').filter(Boolean).map((frame) => frame.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim()).filter(Boolean).map((data) => JSON.parse(data))
+        if (upstream === 'anthropic') {
+          // 同协议透传保留上游帧：输入 usage 在 message_start。
+          const start = frames.find((frame) => frame.type === 'message_start')
+          assert.equal(start.message.usage.input_tokens, 3, `${downstream} ← ${upstream} input usage`)
+        } else {
+          const delta = frames.find((frame) => frame.type === 'message_delta')
+          assert.equal(delta.usage.input_tokens, 3, `${downstream} ← ${upstream} input usage`)
+          assert.equal(delta.usage.output_tokens, 2, `${downstream} ← ${upstream} output usage`)
+        }
+      }
       if (downstream === 'openai-chat') assert(/\[DONE\]/.test(text))
       if (downstream === 'openai-responses') assert(/response\.completed/.test(text))
       if (downstream === 'gemini') assert(/finishReason/.test(text))
@@ -1117,6 +1129,31 @@ test('streaming tool calls convert incrementally with matching ids and arguments
   assert.equal(upstreamBody.tools[0].function.name, 'get_weather')
 })
 
+test('late OpenAI stream usage reaches Anthropic clients so auto-compact can track context', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream(async (call, res) => {
+    const body = JSON.parse(call.body.toString())
+    assert.equal(body.stream_options.include_usage, true)
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"id":"chat_late","model":"gpt6","choices":[{"index":0,"delta":{"role":"assistant","content":"hel"}}]}\n\n')
+    await delay(15)
+    res.write('data: {"id":"chat_late","model":"gpt6","choices":[{"index":0,"delta":{"content":"lo"}}]}\n\n')
+    res.end('data: {"id":"chat_late","model":"gpt6","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40}}}\n\ndata: [DONE]\n\n')
+  })
+  f.platform(url, ['chat-key'], { upstreamProtocol: 'openai-chat', models: ['gpt6'] })
+  await f.start()
+  const result = await post(f, '/v1/messages', { model: 'gpt6', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(result.status, 200)
+  const frames = result.body.toString().split('\n\n').filter(Boolean).map((frame) => frame.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim()).filter(Boolean).map((data) => JSON.parse(data))
+  const start = frames.find((frame) => frame.type === 'message_start')
+  assert.equal(start.message.usage.input_tokens, 0)
+  const delta = frames.find((frame) => frame.type === 'message_delta')
+  assert.deepEqual(delta.usage, { input_tokens: 60, output_tokens: 7, cache_read_input_tokens: 40 })
+  const log = f.db.getData().logs[0]
+  assert.equal(log.promptTokens, 107)
+  assert.equal(log.completionTokens, 7)
+})
+
 test('base64 images convert while external image URLs fail with a field-level 400', async (t) => {
   const f = await fixture(t)
   const url = await f.upstream((call, res) => {
@@ -1140,6 +1177,191 @@ test('base64 images convert while external image URLs fail with a field-level 40
   assert.equal(rejected.status, 400)
   assert.match(rejected.body.toString(), /image|图片/i)
   assert.equal(f.calls.length, 1)
+})
+
+test('user images convert to Anthropic upstream from chat, responses and gemini inputs', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream((call, res) => {
+    const body = JSON.parse(call.body.toString())
+    const images = body.messages.flatMap((message) => Array.isArray(message.content) ? message.content : []).filter((block) => block.type === 'image')
+    jsonResponse(res, { id: 'msg_img', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: images.map((block) => block.source.data).join(',') || 'none' }], stop_reason: 'end_turn', usage: { input_tokens: 2, output_tokens: 1 } })
+  })
+  f.platform(url, ['anth-key'], { upstreamProtocol: 'anthropic', models: ['claude-img'], type: 'anthropic' })
+  await f.start()
+  const chat = await post(f, '/v1/chat/completions', { model: 'claude-img', messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } }] }] })
+  assert.equal(chat.status, 200)
+  assert.equal(JSON.parse(chat.body.toString()).choices[0].message.content, 'aGVsbG8=')
+  const responses = await post(f, '/v1/responses', { model: 'claude-img', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,aGVsbG8=' }] }] })
+  assert.equal(responses.status, 200)
+  assert.equal(JSON.parse(responses.body.toString()).output[0].content[0].text, 'aGVsbG8=')
+  const gemini = await post(f, '/v1beta/models/claude-img:generateContent', { contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'aGVsbG8=' } }] }] })
+  assert.equal(gemini.status, 200)
+  assert.equal(JSON.parse(gemini.body.toString()).candidates[0].content.parts[0].text, 'aGVsbG8=')
+  for (const call of f.calls) {
+    const body = JSON.parse(call.body.toString())
+    const image = body.messages[0].content.find((block) => block.type === 'image')
+    assert.deepEqual(image.source, { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' })
+  }
+})
+
+test('tool results keep the function name when converting to Gemini from Anthropic and Chat', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream((call, res) => {
+    const body = JSON.parse(call.body.toString())
+    const names = body.contents.flatMap((content) => content.parts).filter((part) => part.functionResponse).map((part) => part.functionResponse.name)
+    jsonResponse(res, { candidates: [{ content: { role: 'model', parts: [{ text: names.join(',') || 'none' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1 } })
+  })
+  f.platform(url, ['google-key'], { upstreamProtocol: 'gemini', models: ['gemini-tools'], type: 'custom' })
+  await f.start()
+  const tools = [{ name: 'get_weather', description: 'weather', input_schema: { type: 'object', properties: {} } }]
+  const anthropic = await post(f, '/v1/messages', { model: 'gemini-tools', max_tokens: 32, tools, messages: [
+    { role: 'user', content: 'weather?' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'get_weather', input: { city: 'Shanghai' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'sunny' }] }
+  ] })
+  assert.equal(anthropic.status, 200)
+  assert.equal(JSON.parse(anthropic.body.toString()).content[0].text, 'get_weather')
+  const chat = await post(f, '/v1/chat/completions', { model: 'gemini-tools', messages: [
+    { role: 'user', content: 'weather?' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_1', content: 'sunny' }
+  ] })
+  assert.equal(chat.status, 200)
+  assert.equal(JSON.parse(chat.body.toString()).choices[0].message.content, 'get_weather')
+  for (const call of f.calls) {
+    const body = JSON.parse(call.body.toString())
+    const response = body.contents.flatMap((content) => content.parts).find((part) => part.functionResponse)
+    assert.equal(response.functionResponse.name, 'get_weather')
+  }
+})
+
+test('empty and thinking-only history messages are dropped instead of producing invalid content', async (t) => {
+  const f = await fixture(t)
+  const inspected = []
+  const anthropicUrl = await f.upstream((call, res) => {
+    inspected.push({ protocol: 'anthropic', body: JSON.parse(call.body.toString()) })
+    nonStreamUpstream('anthropic')(call, res)
+  })
+  const geminiUrl = await f.upstream((call, res) => {
+    inspected.push({ protocol: 'gemini', body: JSON.parse(call.body.toString()) })
+    nonStreamUpstream('gemini')(call, res)
+  })
+  f.platform(anthropicUrl, ['anth-key'], { upstreamProtocol: 'anthropic', models: ['claude-empty'], type: 'anthropic' })
+  f.platform(geminiUrl, ['google-key'], { upstreamProtocol: 'gemini', models: ['gemini-empty'], type: 'custom' })
+  await f.start()
+  const toAnthropic = await post(f, '/v1beta/models/claude-empty:generateContent', { contents: [
+    { role: 'user', parts: [{ text: 'hi' }] },
+    { role: 'model', parts: [{ text: 'answer' }] },
+    { role: 'user', parts: [{ thought: true, text: 'internal' }] }
+  ] })
+  assert.equal(toAnthropic.status, 200)
+  const toGemini = await post(f, '/v1/messages', { model: 'gemini-empty', max_tokens: 32, messages: [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'secret', signature: 'sig' }, { type: 'text', text: 'answer' }] },
+    { role: 'user', content: [] }
+  ] })
+  assert.equal(toGemini.status, 200)
+  const anthropicBody = inspected.find((item) => item.protocol === 'anthropic').body
+  assert.equal(anthropicBody.messages.length, 2)
+  assert(anthropicBody.messages.every((message) => Array.isArray(message.content) && message.content.length > 0))
+  const geminiBody = inspected.find((item) => item.protocol === 'gemini').body
+  assert(geminiBody.contents.every((content) => content.parts.length > 0))
+  assert.deepEqual(geminiBody.contents.map((content) => content.role), ['user', 'model'])
+})
+
+test('repeated same-name Gemini function calls pair results with the correct call ids', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream(nonStreamUpstream('openai-chat'))
+  f.platform(url, ['chat-key'], { upstreamProtocol: 'openai-chat', models: ['m-parallel'] })
+  await f.start()
+  const result = await post(f, '/v1beta/models/m-parallel:generateContent', { contents: [
+    { role: 'user', parts: [{ text: 'weather in two cities' }] },
+    { role: 'model', parts: [
+      { functionCall: { name: 'get_weather', args: { city: 'A' } } },
+      { functionCall: { name: 'get_weather', args: { city: 'B' } } }
+    ] },
+    { role: 'user', parts: [
+      { functionResponse: { name: 'get_weather', response: { result: 'sunny A' } } },
+      { functionResponse: { name: 'get_weather', response: { result: 'sunny B' } } }
+    ] }
+  ] })
+  assert.equal(result.status, 200)
+  const body = JSON.parse(f.calls[0].body.toString())
+  const assistant = body.messages.find((message) => message.role === 'assistant')
+  assert.equal(assistant.tool_calls.length, 2)
+  assert.notEqual(assistant.tool_calls[0].id, assistant.tool_calls[1].id)
+  const toolMessages = body.messages.filter((message) => message.role === 'tool')
+  assert.equal(toolMessages.length, 2)
+  assert.equal(toolMessages[0].tool_call_id, assistant.tool_calls[0].id)
+  assert.equal(toolMessages[0].content, JSON.stringify({ result: 'sunny A' }))
+  assert.equal(toolMessages[1].tool_call_id, assistant.tool_calls[1].id)
+  assert.equal(toolMessages[1].content, JSON.stringify({ result: 'sunny B' }))
+})
+
+test('parallel streaming tool calls survive conversion to Gemini downstream', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream(async (_call, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"id":"chat_par","model":"gpt6","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"get_weather","arguments":""}},{"index":1,"id":"call_b","type":"function","function":{"name":"get_time","arguments":""}}]}}]}\n\n')
+    res.write('data: {"id":"chat_par","model":"gpt6","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"city\\":\\"A\\"}"}},{"index":1,"function":{"arguments":"{\\"tz\\":\\"UTC\\"}"}}]}}]}\n\n')
+    res.end('data: {"id":"chat_par","model":"gpt6","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\ndata: [DONE]\n\n')
+  })
+  f.platform(url, ['chat-key'], { upstreamProtocol: 'openai-chat', models: ['gpt6'] })
+  await f.start()
+  const result = await post(f, '/v1beta/models/gpt6:streamGenerateContent?alt=sse', { contents: [{ role: 'user', parts: [{ text: 'weather and time' }] }] })
+  assert.equal(result.status, 200)
+  const frames = result.body.toString().split('\n\n').filter(Boolean).map((frame) => frame.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim()).filter(Boolean).map((data) => JSON.parse(data))
+  const calls = frames.flatMap((frame) => frame.candidates?.[0]?.content?.parts || []).filter((part) => part.functionCall).map((part) => part.functionCall)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls.find((call) => call.name === 'get_weather').args, { city: 'A' })
+  assert.deepEqual(calls.find((call) => call.name === 'get_time').args, { tz: 'UTC' })
+})
+
+test('Anthropic server-side tool history blocks are skipped instead of failing conversion', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream(nonStreamUpstream('openai-chat'))
+  f.platform(url, ['chat-key'], { upstreamProtocol: 'openai-chat', models: ['m-search'] })
+  await f.start()
+  const result = await post(f, '/v1/messages', { model: 'm-search', max_tokens: 32, messages: [
+    { role: 'user', content: 'search something' },
+    { role: 'assistant', content: [
+      { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'x' } },
+      { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [{ type: 'web_search_result', url: 'https://example.com', title: 't' }] },
+      { type: 'text', text: 'found it' }
+    ] },
+    { role: 'user', content: 'thanks' }
+  ] })
+  assert.equal(result.status, 200)
+  const body = JSON.parse(f.calls[0].body.toString())
+  const assistant = body.messages.find((message) => message.role === 'assistant')
+  assert.equal(assistant.content, 'found it')
+})
+
+test('stream usage keeps cache details for Chat and Responses downstream', async (t) => {
+  const f = await fixture(t)
+  const url = await f.upstream(async (_call, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_cache","model":"claude-x","usage":{"input_tokens":60,"output_tokens":0,"cache_read_input_tokens":40}}}\n\n')
+    res.write('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n')
+    res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n')
+    res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n')
+    res.write('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}\n\n')
+    res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+  })
+  f.platform(url, ['anth-key'], { upstreamProtocol: 'anthropic', models: ['claude-x'], type: 'anthropic' })
+  await f.start()
+  const chat = await post(f, '/v1/chat/completions', { model: 'claude-x', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(chat.status, 200)
+  const chatFrames = chat.body.toString().split('\n\n').filter(Boolean).map((frame) => frame.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim()).filter((data) => data && data !== '[DONE]').map((data) => JSON.parse(data))
+  const chatUsage = chatFrames.find((frame) => frame.usage)?.usage
+  assert.equal(chatUsage.prompt_tokens, 100)
+  assert.equal(chatUsage.prompt_tokens_details.cached_tokens, 40)
+  const responses = await post(f, '/v1/responses', { model: 'claude-x', stream: true, input: 'hi' })
+  assert.equal(responses.status, 200)
+  const responseFrames = responses.body.toString().split('\n\n').filter(Boolean).map((frame) => frame.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim()).filter(Boolean).map((data) => JSON.parse(data))
+  const completed = responseFrames.find((frame) => frame.type === 'response.completed')
+  assert.equal(completed.response.usage.input_tokens, 100)
+  assert.equal(completed.response.usage.input_tokens_details.cached_tokens, 40)
 })
 
 test('unsupported cross-protocol parameters and upstream errors return protocol-shaped bodies', async (t) => {

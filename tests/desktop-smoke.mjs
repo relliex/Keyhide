@@ -324,7 +324,7 @@ try {
     await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setBounds({ width: 1280, height: 860 }) })
   })
   await check('Desktop workspace screenshot is non-blank and correct version', async () => {
-    assert((await page.locator('body').innerText()).includes('1.1.1'))
+    assert((await page.locator('body').innerText()).includes('1.1.2'))
     await page.screenshot({ path: join(screenshots, packaged ? `keyhide-${packageLabel}-workspace.png` : 'keyhide-workspace.png') })
     const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content')
     assert(!csp.includes('unsafe-eval'))

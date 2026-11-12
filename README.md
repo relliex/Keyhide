@@ -9,7 +9,7 @@
 <h3>本地 AI 中转服务 · API 密钥保护 · 多平台聚合代理</h3>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.1-purple.svg)](https://github.com/relliex/Keyhide/releases)
+[![Version](https://img.shields.io/badge/version-1.1.2-purple.svg)](https://github.com/relliex/Keyhide/releases)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F.svg)](https://www.electronjs.org)
 [![Platform](https://img.shields.io/badge/platform-Windows-blue.svg)](https://github.com/relliex/Keyhide/releases)
 
@@ -31,6 +31,15 @@
 Keyhide 是一个运行在本地的 AI 中转代理服务。它为你生成一组**伪装的 URL 和 API Key**，你的开发项目使用这组伪装凭证调用 Keyhide，Keyhide 再转发请求到你真实的上游 AI 平台（OpenAI、Anthropic 或任何兼容的中转站）。
 
 **核心价值**：当你把项目上传到 GitHub 时，代码里只有伪装凭证，真实的 API Key 永远留在本地，不会泄露。
+
+### 🆕 1.1.2 更新
+
+- **修复上下文统计**：跨协议转换时向 OpenAI 上游显式索取流式 usage，并在 Anthropic `message_delta` 中补发累计输入 token（含缓存拆分），Claude Code 等客户端的自动上下文压缩恢复正常。
+- **修复图片转换**：OpenAI Chat / Responses / Gemini 输入中的 base64 图片现在可以正确转换为 Anthropic 上游的 image 块，不再一律报错。
+- **修复 Gemini 工具结果**：从 Anthropic / Chat / Responses 转换到 Gemini 时，`functionResponse` 使用真实函数名而不是调用 id；同名函数并行调用的结果按顺序正确配对。
+- **修复并行工具流式转换**：OpenAI 上游的多个并行工具调用转换到 Gemini 下游时不再丢失或互相覆盖。
+- **更健壮的历史兼容**：纯思考/空内容消息不再产生非法的空 content；Anthropic 历史中的 web_search 等服务端工具块安全跳过而不是整个请求 400。
+- **流式 usage 细节补齐**：Chat / Responses / Gemini 下游的流式结束帧现在也携带缓存与推理 token 明细，与非流式响应一致。
 
 ### 🆕 1.1.1 更新
 
@@ -72,7 +81,7 @@ Keyhide 是一个运行在本地的 AI 中转代理服务。它为你生成一�
 #### 方式一：下载安装包（推荐普通用户）
 
 1. 前往 [Releases](../../releases) 页面下载最新版本
-2. 运行 `Keyhide-Setup-1.1.1.exe` 安装，或使用 `Keyhide-Portable-1.1.1.exe` 免安装运行
+2. 运行 `Keyhide-Setup-1.1.2.exe` 安装，或使用 `Keyhide-Portable-1.1.2.exe` 免安装运行
 3. 打开 Keyhide，进入「上游平台」页面
 4. 点击「添加平台」，填写：
    - **平台名称**：例如 `OpenAI 官方`
@@ -263,6 +272,15 @@ Keyhide is a local AI relay proxy service. It generates a pair of **masked URL a
 
 **Core value**: When you upload your project to GitHub, the code only contains masked credentials — your real API keys never leave your local machine.
 
+### 🆕 What's New in 1.1.2
+
+- **Context tracking fixed**: cross-protocol conversion now requests streaming usage from OpenAI upstreams and emits cumulative input tokens (with cache split) in Anthropic `message_delta`, restoring auto-compaction in Claude Code and similar clients.
+- **Image conversion fixed**: base64 images from OpenAI Chat / Responses / Gemini inputs now convert to Anthropic `image` blocks instead of always failing.
+- **Gemini tool results fixed**: converting from Anthropic / Chat / Responses to Gemini now sends the real function name in `functionResponse` instead of the call id; repeated same-name parallel calls pair results in order.
+- **Parallel tool streaming fixed**: multiple parallel tool calls from OpenAI upstreams no longer get lost or overwritten when converting to Gemini downstream.
+- **More robust history handling**: thinking-only/empty messages no longer produce invalid empty content; Anthropic server-side tool blocks (e.g. web_search) in history are skipped instead of failing the whole request with 400.
+- **Streaming usage details**: Chat / Responses / Gemini downstream finish frames now carry cache and reasoning token details, matching non-stream responses.
+
 ### 🆕 What's New in 1.1.1
 
 - **Four dedicated downstream entries**: `/chat`, `/responses`, `/claude` and `/gemini` map to OpenAI Chat, OpenAI Responses, Anthropic Messages and Gemini generateContent, so Chat and Responses no longer share an ambiguous `/v1` entry.
@@ -303,7 +321,7 @@ Keyhide is a local AI relay proxy service. It generates a pair of **masked URL a
 #### Option 1: Download Installer (Recommended for users)
 
 1. Go to the [Releases](../../releases) page and download the latest version
-2. Run `Keyhide-Setup-1.1.1.exe` to install, or use `Keyhide-Portable-1.1.1.exe` for portable mode
+2. Run `Keyhide-Setup-1.1.2.exe` to install, or use `Keyhide-Portable-1.1.2.exe` for portable mode
 3. Open Keyhide and navigate to the **Upstream Platforms** page
 4. Click **Add Platform** and fill in:
    - **Platform Name**: e.g., `OpenAI Official`

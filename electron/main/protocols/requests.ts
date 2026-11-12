@@ -55,7 +55,7 @@ function decodeAnthropicRequest(value: unknown, modelFromPath: string): IRReques
   }
   const tools = anthropicTools(body.tools)
   return {
-    model: requestModel(body, modelFromPath), system, messages: dropAssistantImages(messages), tools,
+    model: requestModel(body, modelFromPath), system, messages: cleanMessages(messages), tools,
     toolChoice: anthropicToolChoice(body.tool_choice), stream: requestStream(body),
     maxTokens: optionalNumber(body.max_tokens, 'max_tokens', true),
     temperature: optionalNumber(body.temperature, 'temperature'),
@@ -78,13 +78,12 @@ function systemText(value: unknown, field: string): string[] {
   return texts
 }
 
-/** 助手历史中的图片在多数目标协议中无法表达；保留文字/工具调用，避免整个请求失败。 */
-function dropAssistantImages(messages: IRMessage[]): IRMessage[] {
+/** 助手历史中的图片在多数目标协议中无法表达；纯思考/空内容消息会编出非法的空 content，一并移除。 */
+function cleanMessages(messages: IRMessage[]): IRMessage[] {
   const result: IRMessage[] = []
   for (const message of messages) {
-    if (message.role !== 'assistant') { result.push(message); continue }
-    const parts = message.parts.filter((part) => part.type !== 'image')
-    if (parts.length) result.push({ role: 'assistant', parts })
+    const parts = message.role === 'assistant' ? message.parts.filter((part) => part.type !== 'image') : message.parts
+    if (parts.length) result.push({ role: message.role, parts })
   }
   return result
 }
@@ -112,8 +111,8 @@ function anthropicContent(value: unknown): IRPart[] {
       const toolCallId = optionalString(block.tool_use_id, 'tool_result.tool_use_id')
       if (!toolCallId) throw new ProtocolConversionError('tool_result', '缺少 tool_use_id')
       parts.push({ type: 'tool_result', toolCallId, content: resultContent(block.content, 'tool_result.content') })
-    } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
-      // 推理轨迹与签名无法跨协议表达，保留可见文本和工具调用即可。
+    } else if (block.type === 'thinking' || block.type === 'redacted_thinking' || block.type === 'server_tool_use' || block.type === 'web_search_tool_result' || block.type === 'mcp_tool_use' || block.type === 'mcp_tool_result') {
+      // 推理轨迹、签名与供应商内置工具块无法跨协议表达，保留可见文本和工具调用即可。
     } else {
       throw new ProtocolConversionError('messages.content.type', `无法转换的内容类型 ${String(block.type)}`)
     }
@@ -217,7 +216,7 @@ function decodeChatRequest(value: unknown, modelFromPath: string): IRRequest {
     }
   }
   return {
-    model: requestModel(body, modelFromPath), system, messages: dropAssistantImages(messages), tools: chatTools(body.tools),
+    model: requestModel(body, modelFromPath), system, messages: cleanMessages(messages), tools: chatTools(body.tools),
     toolChoice: chatToolChoice(body.tool_choice), stream: requestStream(body),
     maxTokens: optionalNumber(body.max_completion_tokens ?? body.max_tokens, 'max_tokens', true),
     temperature: optionalNumber(body.temperature, 'temperature'),
@@ -327,7 +326,7 @@ function decodeResponsesRequest(value: unknown, modelFromPath: string): IRReques
     }
   }
   return {
-    model: requestModel(body, modelFromPath), system, messages: dropAssistantImages(messages),
+    model: requestModel(body, modelFromPath), system, messages: cleanMessages(messages),
     tools: responsesTools(body.tools), toolChoice: responsesToolChoice(body.tool_choice),
     stream: requestStream(body),
     maxTokens: optionalNumber(body.max_output_tokens, 'max_output_tokens', true),
@@ -416,7 +415,8 @@ function decodeGeminiRequest(value: unknown, modelFromPath: string): IRRequest {
     for (const part of geminiParts(instruction.parts, 'systemInstruction.parts', true)) if (part.type === 'text') system.push(part.text)
   }
   const messages: IRMessage[] = []
-  const callIds = new Map<string, string>()
+  // 同名函数可能被并行调用多次，按出现顺序配对，避免结果全部挂到最后一个调用上。
+  const callIds = new Map<string, string[]>()
   let callCounter = 0
   for (const raw of asArray(body.contents, 'contents')) {
     const content = asRecord(raw, 'contents')
@@ -438,14 +438,18 @@ function decodeGeminiRequest(value: unknown, modelFromPath: string): IRRequest {
         const name = optionalString(call.name, 'functionCall.name')
         if (!name) throw new ProtocolConversionError('functionCall.name', '缺少工具名称')
         const id = `keyhide_call_${++callCounter}`
-        callIds.set(name, id)
+        const queue = callIds.get(name) || []
+        queue.push(id)
+        callIds.set(name, queue)
         parts.push({ type: 'tool_call', id, name, arguments: JSON.stringify(call.args ?? {}) })
       } else if (part.functionResponse !== undefined) {
         const result = asRecord(part.functionResponse, 'contents.parts.functionResponse')
         const name = optionalString(result.name, 'functionResponse.name')
         if (!name) throw new ProtocolConversionError('functionResponse.name', '缺少工具名称')
         const text = result.response === undefined ? '' : typeof result.response === 'string' ? result.response : JSON.stringify(result.response)
-        parts.push({ type: 'tool_result', toolCallId: callIds.get(name) || name, name, content: [{ type: 'text', text }] })
+        const queue = callIds.get(name)
+        const matchedId = queue && queue.length ? queue.shift() : undefined
+        parts.push({ type: 'tool_result', toolCallId: matchedId || name, name, content: [{ type: 'text', text }] })
       } else if (part.thought === true || part.thoughtSignature !== undefined) {
         // 思考内容与签名依赖 Gemini 服务端状态，跨协议时跳过而不是中断整个请求。
         continue
@@ -459,7 +463,7 @@ function decodeGeminiRequest(value: unknown, modelFromPath: string): IRRequest {
   }
   const config = body.generationConfig === undefined || body.generationConfig === null ? {} : asRecord(body.generationConfig, 'generationConfig')
   return {
-    model: requestModel(body, modelFromPath), system, messages: dropAssistantImages(messages),
+    model: requestModel(body, modelFromPath), system, messages: cleanMessages(messages),
     tools: geminiTools(body.tools), toolChoice: geminiToolChoice(body.toolConfig),
     stream: requestStream(body),
     maxTokens: optionalNumber(config.maxOutputTokens, 'generationConfig.maxOutputTokens', true),
@@ -538,7 +542,7 @@ function encodeAnthropicRequest(request: IRRequest): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: request.model,
     max_tokens: request.maxTokens ?? 4096,
-    messages: request.messages.map((message) => ({ role: message.role, content: anthropicBlocks(message, false) }))
+    messages: request.messages.map((message) => ({ role: message.role, content: anthropicBlocks(message) }))
   }
   if (request.system.length) body.system = request.system.join('\n\n')
   if (request.tools.length) body.tools = request.tools.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.parameters }))
@@ -558,12 +562,12 @@ function encodeAnthropicToolChoice(choice: IRToolChoice): Record<string, unknown
   return { type: 'tool', name: choice.name }
 }
 
-function anthropicBlocks(message: IRMessage, allowImages = true): unknown[] {
+function anthropicBlocks(message: IRMessage): unknown[] {
   const blocks: unknown[] = []
   for (const part of message.parts) {
     if (part.type === 'text') blocks.push({ type: 'text', text: part.text })
     else if (part.type === 'image') {
-      if (!allowImages || message.role === 'assistant') throw new ProtocolConversionError('messages.content.image', 'Anthropic 只支持 user 消息中的图片')
+      if (message.role === 'assistant') throw new ProtocolConversionError('messages.content.image', 'Anthropic 只支持 user 消息中的图片')
       blocks.push({ type: 'image', source: { type: 'base64', media_type: part.mediaType, data: part.data } })
     } else if (part.type === 'tool_call') {
       blocks.push({ type: 'tool_use', id: part.id, name: part.name, input: parseJsonValue(part.arguments, 'tool_call.arguments') })
@@ -608,6 +612,8 @@ function encodeChatRequest(request: IRRequest): Record<string, unknown> {
     flush()
   }
   const body: Record<string, unknown> = { model: request.model, messages, stream: request.stream }
+  // OpenAI 流式默认不返回 usage；不显式索取时下游（如 Claude Code）拿不到输入 token 数，自动压缩会失效。
+  if (request.stream) body.stream_options = { include_usage: true }
   if (request.maxTokens !== undefined) body.max_tokens = request.maxTokens
   if (request.temperature !== undefined) body.temperature = request.temperature
   if (request.topP !== undefined) body.top_p = request.topP
@@ -667,6 +673,9 @@ function encodeResponsesToolChoice(choice: IRToolChoice): unknown {
 }
 
 function encodeGeminiRequest(request: IRRequest): Record<string, unknown> {
+  // Gemini 的 functionResponse 只认函数名；其他协议的工具结果只带调用 id，需要回查对应的工具名。
+  const toolNames = new Map<string, string>()
+  for (const message of request.messages) for (const part of message.parts) if (part.type === 'tool_call') toolNames.set(part.id, part.name)
   const contents: Record<string, unknown>[] = []
   for (const message of request.messages) {
     const parts: Record<string, unknown>[] = []
@@ -675,7 +684,7 @@ function encodeGeminiRequest(request: IRRequest): Record<string, unknown> {
       else if (part.type === 'image') parts.push({ inlineData: { mimeType: part.mediaType, data: part.data } })
       else if (part.type === 'tool_call') parts.push({ functionCall: { name: part.name, args: parseJsonValue(part.arguments, 'tool_call.arguments') } })
       else {
-        parts.push({ functionResponse: { name: part.name || part.toolCallId, response: { result: part.content.map((item) => item.type === 'text' ? item.text : '').join('') } } })
+        parts.push({ functionResponse: { name: part.name || toolNames.get(part.toolCallId) || part.toolCallId, response: { result: part.content.map((item) => item.type === 'text' ? item.text : '').join('') } } })
       }
     }
     const role = message.role === 'assistant' ? 'model' : 'user'

@@ -3,7 +3,7 @@ import https from 'https'
 import type { ApiProtocol, UpstreamPlatform, UpstreamKey } from '../../shared/types'
 import { protocolFromRoutePrefix } from '../../shared/protocols'
 
-export const BACKEND_VERSION = '1.1.1'
+export const BACKEND_VERSION = '1.1.2'
 const hopByHop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
 const protocolHeaders = ['anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access', 'openai-beta', 'openai-organization', 'openai-project', 'x-stainless-arch', 'x-stainless-lang', 'x-stainless-os', 'x-stainless-package-version', 'x-stainless-retry-count', 'x-stainless-runtime', 'x-stainless-runtime-version', 'x-stainless-timeout', 'x-goog-api-key']
 
