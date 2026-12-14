@@ -7,7 +7,7 @@ import {
   CheckCircle2, AlertTriangle, CircleMinus, Clock, RotateCcw, X
 } from 'lucide-react'
 import type { RequestLog } from '../../electron/shared/types'
-import { protocolLabel, PROTOCOL_SHORT_LABELS } from '../../electron/shared/protocols'
+import { protocolLabel, protocolEntryMismatch, PROTOCOL_SHORT_LABELS } from '../../electron/shared/protocols'
 import { errorMessage } from '../lib/utils'
 
 const PAGE_SIZE = 50
@@ -321,7 +321,7 @@ export function Logs() {
               <caption className="sr-only">当前筛选的保留日志，第 {currentPage} 页，共 {totalPages} 页，每页最多 50 条。使用每行的查看详情按钮打开完整记录。</caption>
               <thead className="border-b border-border bg-bg-tertiary text-xs text-text-secondary">
                 <tr>
-                  {['状态', '模型 / 路径', '平台 / Key 标签', '格式', 'Token', '耗时', '时间', '操作'].map((label) =>
+                  {['状态', '模型 / 路径', '平台 / Key 标签', '客户端 / 上游协议', 'Token', '耗时', '时间', '操作'].map((label) =>
                     <th key={label} scope="col" className="whitespace-nowrap px-4 py-3 font-medium">{label}</th>)}
                 </tr>
               </thead>
@@ -338,7 +338,7 @@ export function Logs() {
                       <p className="truncate text-xs text-text-secondary" title={log.platformName}>{log.platformName || '未命中平台'}</p>
                       <p className="mt-1 truncate text-xs text-text-muted" title={log.keyLabel}>{log.keyLabel || '未记录 Key 标签'}</p>
                     </td>
-                    <td className="px-4 py-3"><Badge>{PROTOCOL_SHORT_LABELS[log.format] || log.format}</Badge></td>
+                    <td className="px-4 py-3"><div className="space-y-1 text-xs"><p><span className="mr-2 text-text-muted">客户端</span><Badge>{PROTOCOL_SHORT_LABELS[log.format] || log.format}</Badge></p><p><span className="mr-2 text-text-muted">上游</span><Badge>{log.upstreamProtocol ? PROTOCOL_SHORT_LABELS[log.upstreamProtocol] : '未记录'}</Badge></p>{protocolEntryMismatch(log.path, log.format) && <p className="max-w-48 text-warning" title={protocolEntryMismatch(log.path, log.format)!}>入口与请求格式不一致</p>}</div></td>
                     <td className="numeric whitespace-nowrap px-4 py-3 text-xs tabular-nums text-text-secondary">{log.promptTokens + log.completionTokens > 0 ? (log.promptTokens + log.completionTokens).toLocaleString() : '—'}</td>
                     <td className="numeric whitespace-nowrap px-4 py-3 text-xs tabular-nums text-text-secondary">{log.duration.toLocaleString()} ms</td>
                     <td className="whitespace-nowrap px-4 py-3 text-xs text-text-muted"><time dateTime={new Date(log.timestamp).toISOString()} title={new Date(log.timestamp).toLocaleString('zh-CN')}>{formatTime(log.timestamp, referenceTime)}</time></td>
@@ -367,6 +367,7 @@ export function Logs() {
       {selectedLog && <Modal open onClose={() => setSelectedLog(null)} title="请求详情" width="720px"
         footer={<Button variant="secondary" onClick={() => setSelectedLog(null)}>关闭详情</Button>}>
         <div className="mb-5 flex flex-wrap items-center gap-3"><LogStatus log={selectedLog} /><span className="text-xs text-text-muted">此记录不包含真实 API Key 或请求正文。</span></div>
+        {protocolEntryMismatch(selectedLog.path, selectedLog.format) && <p role="note" className="mb-5 rounded-lg border border-warning/40 p-3 text-sm leading-relaxed text-text-secondary">{protocolEntryMismatch(selectedLog.path, selectedLog.format)}</p>}
         <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <DetailItem label="请求方法" value={selectedLog.method} />
           <DetailItem label="请求路径" value={selectedLog.path} />

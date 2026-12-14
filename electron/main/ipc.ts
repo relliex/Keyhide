@@ -19,6 +19,7 @@ import {
 import { startProxy, stopProxy, isProxyRunning, fetchUpstreamModels, testConnection, previewProxyRoute } from './proxy-server'
 import { clearRoutingState, keyRetryAt } from './upstream/manager'
 import { atomicWriteFile } from './persistence'
+import { getThemeSnapshot, synchronizeAppearance } from './window'
 import type { UpstreamPlatform, ProxyConfig, AppSettings, ModelAliasUpdate, LogProtocol } from '../shared/types'
 
 /** 生成随机 API Key */
@@ -30,6 +31,11 @@ const MAX_CONFIG_BYTES = 10 * 1024 * 1024
 const rendererSnapshots = new Map<number, Map<string, UpstreamPlatform>>()
 
 export function registerIpc(): void {
+  // A fresh synchronous enum-only snapshot is requested by each sandboxed preload,
+  // including reloads. No configuration, secrets, or filesystem paths cross this channel.
+  ipcMain.on('get-theme-snapshot', (event) => { event.returnValue = getThemeSnapshot() })
+  ipcMain.handle('get-theme', () => getThemeSnapshot())
+
   // Keep the last delivered view so stale configuration edits do not undo runtime key status.
   ipcMain.handle('get-data', async (event) => {
     const data = getData()
@@ -72,6 +78,7 @@ export function registerIpc(): void {
   // 保存设置
   ipcMain.handle('save-settings', async (_, settings: Partial<AppSettings>) => {
     const saved = saveSettings(settings)
+    synchronizeAppearance()
     // 切换 Key 故障策略时清除已有冷却，让新策略立即生效。
     if (settings && typeof settings === 'object' && settings.keyErrorPolicy !== undefined) clearRoutingState()
     return saved
@@ -95,8 +102,10 @@ export function registerIpc(): void {
       if (!stopped.success) throw new Error(stopped.message)
     }
     clearAllData()
+    synchronizeAppearance()
     clearRoutingState()
     rendererSnapshots.clear()
+    return getData()
   })
 
   // 启动代理
@@ -158,9 +167,10 @@ export function registerIpc(): void {
     try {
       if (typeof dataStr !== 'string' || Buffer.byteLength(dataStr, 'utf8') > MAX_CONFIG_BYTES) throw new Error('配置文件必须是字符串，且不能超过 10MB')
       importConfig(JSON.parse(dataStr))
+      synchronizeAppearance()
       clearRoutingState()
       rendererSnapshots.clear()
-      return { success: true, message: '配置导入成功' }
+      return { success: true, message: '配置导入成功', data: getData() }
     } catch (err: any) {
       return { success: false, message: `导入失败: ${err.message}` }
     }

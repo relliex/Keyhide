@@ -40,6 +40,14 @@ export const PROTOCOL_BASE_PATH: Record<ApiProtocol, string> = {
   gemini: '/gemini'
 }
 
+/** SDK 使用的基础路径；OpenAI SDK 需要包含 /v1，而 Messages 和 Gemini SDK 自行追加版本路径。 */
+export const PROTOCOL_SDK_BASE_PATH: Record<ApiProtocol, string> = {
+  anthropic: '/claude',
+  'openai-chat': '/chat/v1',
+  'openai-responses': '/responses/v1',
+  gemini: '/gemini'
+}
+
 /** 实际生成端点的路径，例如 /chat/v1/chat/completions。 */
 export const PROTOCOL_ENDPOINT_PATH: Record<ApiProtocol, string> = {
   anthropic: '/claude/v1/messages',
@@ -65,7 +73,8 @@ export function detectGenerationProtocol(pathname: string): ApiProtocol | null {
   if (pathname === '/v1/messages') return 'anthropic'
   if (pathname === '/v1/chat/completions') return 'openai-chat'
   if (pathname === '/v1/responses') return 'openai-responses'
-  if (geminiModelAction(pathname)) return 'gemini'
+  const gemini = geminiModelAction(pathname)
+  if (gemini && ['generateContent', 'streamGenerateContent'].includes(gemini.action)) return 'gemini'
   return null
 }
 
@@ -96,6 +105,18 @@ export function retargetSameProtocolPath(pathname: string, protocol: ApiProtocol
   if (!info) return pathname
   const query = pathname.includes('?') ? pathname.slice(pathname.indexOf('?')) : ''
   return `/${info.version}/models/${encodeURIComponent(model)}:${info.action}${query}`
+}
+
+/** 显式入口和实际生成端点冲突时给出提示，不能把 Chat 请求伪装成 Responses。 */
+export function protocolEntryMismatch(path: string, format: LogProtocol): string | null {
+  const segments = path.split('?')[0].split('/').filter(Boolean)
+  const namespace = protocolFromRoutePrefix(segments[0]) || protocolFromRoutePrefix(segments[1] || '')
+  const actual = format === 'openai' ? 'openai-chat' : format
+  if (!namespace || namespace === actual) return null
+  const endpoint = detectGenerationProtocol(`/${segments.slice(protocolFromRoutePrefix(segments[0]) ? 1 : 2).join('/')}`)
+  if (!endpoint || endpoint !== actual) return null
+  const fullPath = `${segments[0] === PROTOCOL_ROUTE_PREFIX[namespace] ? '' : `/${segments[0]}`}${PROTOCOL_ENDPOINT_PATH[namespace]}`
+  return `入口选择了 ${protocolLabel(namespace)}，但客户端实际发送了 ${protocolLabel(actual)} 请求。若要使用 ${protocolLabel(namespace)}，请在客户端选择对应 API 并使用完整端点 ${fullPath}；仅修改基础地址不会改变请求格式。`
 }
 
 export function protocolAuthLabel(protocol: ApiProtocol): string {

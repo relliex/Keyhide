@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { validateHeaderName, validateHeaderValue } from 'http'
+import { THEME_PREFERENCES } from '../shared/types'
 import type { AppData, AppSettings, ProxyConfig, UpstreamPlatform, UpstreamKey } from '../shared/types'
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'ID 只能包含字母、数字、下划线和连字符')
@@ -13,7 +14,8 @@ const aliasName = modelName.refine((value) => !/[/:]/.test(value), '模型别名
 const aliasSchema = z.object({
   model: modelName,
   aliases: z.array(aliasName).max(64).default([]),
-  showOriginal: z.boolean().default(true)
+  showOriginal: z.boolean().default(true),
+  maxContextTokens: z.number().int().min(1).max(100000000).optional()
 })
 const reservedHeaders = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'trailer', 'te', 'proxy-authorization', 'proxy-authenticate'])
 
@@ -109,6 +111,7 @@ const proxySchema = z.object({
   maxLogs: z.number().int().min(0).max(20000)
 })
 
+const themeSchema = z.enum(THEME_PREFERENCES)
 const settingsSchema = z.object({
   routeMode: z.enum(['auto', 'by-model', 'by-path']),
   defaultPlatformId: id.nullable(),
@@ -116,8 +119,12 @@ const settingsSchema = z.object({
   keyErrorPolicy: z.enum(['cooldown', 'ignore', 'disable']),
   autoStartProxy: z.boolean(),
   minimizeToTray: z.boolean(),
-  theme: z.literal('dark')
+  theme: themeSchema.default('system')
 })
+// Zod applies defaults inside optional fields. Sparse writes/imports must NOT inject
+// system and reset an existing explicit theme when saving unrelated preferences.
+const settingsPatchSchema = settingsSchema.partial().extend({ theme: themeSchema.optional() })
+  .transform((settings) => Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined)) as Partial<AppSettings>)
 
 /** 1.0.3 之前的布尔开关迁移为三态策略；其余设置不受影响。 */
 function migrateSettings(value: unknown): unknown {
@@ -157,13 +164,13 @@ export function validateModels(value: unknown): string[] { return parse(modelLis
 export function validateProxy(value: unknown): ProxyConfig { return parse(proxySchema, value) }
 export function validateSettings(value: unknown): AppSettings { return parse(settingsSchema, migrateSettings(value)) }
 export function validateProxyPatch(value: unknown): Partial<ProxyConfig> { return parse(proxySchema.partial(), value) }
-export function validateSettingsPatch(value: unknown): Partial<AppSettings> { return parse(settingsSchema.partial(), migrateSettings(value)) }
+export function validateSettingsPatch(value: unknown): Partial<AppSettings> { return parse(settingsPatchSchema, migrateSettings(value)) }
 
 export function validateData(value: unknown, defaults: AppData): AppData {
   const object = parse(z.object({
     platforms: z.array(platformSchema).max(200).default([]),
     proxy: proxySchema.partial().default({}),
-    settings: z.preprocess(migrateSettings, settingsSchema.partial()).optional(),
+    settings: z.preprocess(migrateSettings, settingsPatchSchema).optional(),
     logs: z.array(logSchema).max(20000).default([])
   }), value)
   if (new Set(object.platforms.map((platform) => platform.id)).size !== object.platforms.length) {
@@ -181,7 +188,7 @@ export function validateImport(value: unknown, current: AppData): AppData {
   const imported = parse(z.object({
     platforms: z.array(platformSchema).max(200).optional(),
     proxy: proxySchema.partial().optional(),
-    settings: z.preprocess(migrateSettings, settingsSchema.partial()).optional()
+    settings: z.preprocess(migrateSettings, settingsPatchSchema).optional()
   }).refine((data) => data.platforms !== undefined || data.proxy !== undefined || data.settings !== undefined, '没有可导入的配置'), value)
   return validateData({
     ...current,

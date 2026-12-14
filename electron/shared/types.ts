@@ -51,6 +51,8 @@ export interface ModelAlias {
   aliases: string[]
   /** 下游目录是否同时保留真实模型名称 */
   showOriginal: boolean
+  /** 实际模型的最大上下文 token 数；未配置时不推断容量 */
+  maxContextTokens?: number
 }
 
 /** 上游平台配置 */
@@ -142,6 +144,32 @@ export type RouteMode = 'auto' | 'by-path' | 'by-model'
 /** Key 出错后的处理策略 */
 export type KeyErrorPolicy = 'cooldown' | 'ignore' | 'disable'
 
+/** 外观偏好与解析后的颜色模式分别保存，跟随系统不会写回配置。 */
+export const THEME_PREFERENCES = ['light', 'dark', 'system'] as const
+export type ThemePreference = typeof THEME_PREFERENCES[number]
+export type ResolvedTheme = 'light' | 'dark'
+export interface ThemeSnapshot {
+  preference: ThemePreference
+  resolved: ResolvedTheme
+}
+
+export function isThemePreference(value: unknown): value is ThemePreference {
+  return value === 'light' || value === 'dark' || value === 'system'
+}
+
+export function resolveTheme(preference: ThemePreference, systemDark: boolean): ResolvedTheme {
+  return preference === 'system' ? (systemDark ? 'dark' : 'light') : preference
+}
+
+/** Copy only validated enums across the preload bridge, never arbitrary IPC payload fields. */
+export function parseThemeSnapshot(value: unknown): ThemeSnapshot | null {
+  if (!value || typeof value !== 'object') return null
+  const { preference, resolved } = value as Record<string, unknown>
+  if (!isThemePreference(preference) || (resolved !== 'light' && resolved !== 'dark')) return null
+  if (preference !== 'system' && preference !== resolved) return null
+  return { preference, resolved }
+}
+
 /** 全局设置 */
 export interface AppSettings {
   /** 路由模式 */
@@ -157,7 +185,7 @@ export interface AppSettings {
   /** 是否最小化到托盘 */
   minimizeToTray: boolean
   /** 主题 */
-  theme: 'dark'
+  theme: ThemePreference
 }
 
 /** 应用完整数据 */
@@ -189,6 +217,8 @@ export interface ModelAliasUpdate {
   showOriginal: boolean
   expectedAliases?: string[]
   expectedShowOriginal?: boolean
+  maxContextTokens?: number | null
+  expectedMaxContextTokens?: number | null
 }
 
 /** IPC 请求/响应类型 */
@@ -202,7 +232,7 @@ export interface IpcApi {
   saveSettings: (settings: Partial<AppSettings>) => Promise<AppSettings>
   clearLogs: () => Promise<void>
   resetStats: () => Promise<void>
-  clearAllData: () => Promise<void>
+  clearAllData: () => Promise<AppData>
   // 服务控制
   startProxy: () => Promise<{ success: boolean; message: string }>
   stopProxy: () => Promise<{ success: boolean; message: string }>
@@ -212,8 +242,11 @@ export interface IpcApi {
   testConnection: (platformId: string) => Promise<{ success: boolean; message: string }>
   // 导入导出
   exportConfig: () => Promise<string>
-  importConfig: (data: string) => Promise<{ success: boolean; message: string }>
+  importConfig: (data: string) => Promise<{ success: boolean; message: string; data?: AppData }>
   previewRoute: (input: { model: string; path: string; format?: LogProtocol }) => Promise<RoutePreview>
+  // 外观：启动快照与事件仅含枚举，不携带任何配置或密钥。
+  getTheme: () => Promise<ThemeSnapshot>
+  onThemeChanged: (callback: (theme: ThemeSnapshot) => void) => () => void
   // 事件
   onLogAdded: (callback: (log: RequestLog) => void) => () => void
   onProxyStatusChanged: (callback: (running: boolean) => void) => () => void

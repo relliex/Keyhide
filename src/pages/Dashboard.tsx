@@ -1,9 +1,14 @@
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { ArrowRight, Activity, ShieldCheck, KeyRound, Network, Play, Square, Plus, Boxes, CheckCircle2, Circle, Server, Code2 } from 'lucide-react'
+import { Activity, Network, Play, Square, Plus, Boxes, CheckCircle2, Circle, Server, ArrowUpRight, Settings2 } from 'lucide-react'
 import { useAppStore } from '../stores/app'
 import { publicModelNames } from '../../electron/shared/models'
-import { Button, Badge, Card, PageHeader, StatCard, CopyButton, EmptyState } from '../components/ui'
-import { clientBaseUrl, usableKeys, formatCount, formatDuration } from '../lib/utils'
+import { modelConfigurationTarget } from '../lib/model-config-target'
+import { PROTOCOL_SHORT_LABELS } from '../../electron/shared/protocols'
+import type { ApiProtocol } from '../../electron/shared/types'
+import { ConnectionDetails } from '../components/ConnectionDetails'
+import { Button, Badge, PageHeader, StatCard } from '../components/ui'
+import { usableKeys, formatCount, formatDuration } from '../lib/utils'
 
 export function Dashboard() {
   const navigate = useNavigate()
@@ -12,37 +17,53 @@ export function Dashboard() {
   const busy = useAppStore((state) => state.proxyBusy)
   const start = useAppStore((state) => state.startProxy)
   const stop = useAppStore((state) => state.stopProxy)
+  const [format, setFormat] = useState<ApiProtocol>('openai-chat')
+  const [selectedModel, setSelectedModel] = useState('')
+  const [shortWindow, setShortWindow] = useState(() => window.matchMedia('(max-height: 900px)').matches)
+  useEffect(() => {
+    const media = window.matchMedia('(max-height: 900px)')
+    const update = () => setShortWindow(media.matches)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+  const recentLimit = shortWindow ? 3 : 4
+  const publicNames = useMemo(() => new Map((data?.platforms || []).map(platform => [platform.id, publicModelNames(platform, data?.settings.enableModelAliases || false)])), [data?.platforms, data?.settings.enableModelAliases])
   if (!data) return null
-  const enabled = data.platforms.filter((platform) => platform.enabled)
-  const ready = enabled.filter((platform) => usableKeys(platform).length > 0)
+  const ready = data.platforms.filter((platform) => platform.enabled && usableKeys(platform).length > 0)
   const keys = ready.reduce((sum, platform) => sum + usableKeys(platform).length, 0)
-  const models = new Set(ready.flatMap((platform) => publicModelNames(platform, data.settings.enableModelAliases))).size
+  const modelNames = [...new Set(ready.flatMap(platform => publicNames.get(platform.id) || []))]
   const logs = data.logs
-  const success = logs.filter((log) => log.statusCode >= 200 && log.statusCode < 300).length
-  const defaultPlatform = ready.find((platform) => platform.id === data.settings.defaultPlatformId)
-  const url = clientBaseUrl(data.proxy)
-  return <div className="page-shell">
-    <PageHeader title="工作台" description="连接你的应用与上游平台。真实密钥只需在这里配置。" action={<Button variant="secondary" onClick={() => navigate('/platforms?new=1')}><Plus className="h-4 w-4" />添加平台</Button>} />
-    <section className="connection-panel">
-      <div className="connection-main">
-        <div className="flex flex-wrap items-start justify-between gap-5"><div><Badge variant={running ? 'success' : 'default'}>{running ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Circle className="h-3.5 w-3.5" />}{running ? '本地代理已连接' : '本地代理未启动'}</Badge><h2 className="mt-4 text-[28px] font-semibold leading-tight tracking-tight">让项目只看见本地凭证。</h2><p className="mt-3 max-w-xl text-sm leading-relaxed text-text-muted">{ready.length ? `已准备好 ${ready.length} 个平台和 ${keys} 个可用密钥，随时可以接入。` : '先添加上游平台与真实密钥，再把本地地址和接入 Key 填入你的应用。'}</p></div><Button size="lg" variant={running ? 'secondary' : 'primary'} loading={busy} disabled={!running && !ready.length} onClick={() => void (running ? stop() : start())}>{running ? <Square className="h-4 w-4" /> : <Play className="h-4 w-4" />}{running ? '停止服务' : '启动服务'}</Button></div>
-        <div className="connection-path" aria-label="请求通过 Keyhide 从应用转发到上游平台">
-          <div className="connection-node"><Code2 className="h-5 w-5 text-text-muted" /><p>你的应用</p><span>只使用本地地址和接入 Key</span></div><ArrowRight className="h-4 w-4 text-text-muted" aria-hidden="true" />
-          <div className="connection-node center"><ShieldCheck className="h-5 w-5 text-accent" /><p>Keyhide</p><span>{url.replace('http://', '')}</span></div><ArrowRight className="h-4 w-4 text-text-muted" aria-hidden="true" />
-          <div className="connection-node"><Network className="h-5 w-5 text-text-muted" /><p>{defaultPlatform?.name || (ready.length ? `${ready.length} 个可用上游` : '上游平台')}</p><span>{data.settings.routeMode === 'by-model' ? '按模型精确匹配' : data.settings.routeMode === 'by-path' ? '默认平台转发' : '自动选择匹配平台'}</span></div>
-        </div>
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-bg-primary/30 px-7 py-4"><span className="flex items-center gap-2 text-xs text-text-muted"><KeyRound className="h-4 w-4" />接入凭证与真实密钥分离；接入 Key 仍需妥善保管。</span><Button variant="ghost" size="sm" onClick={() => navigate('/proxy')}>查看接入地址与配置<ArrowRight className="h-3.5 w-3.5" /></Button></div>
-    </section>
-    {!ready.length && <section className="mt-6 rounded-xl border border-border p-5"><h2 className="text-sm font-semibold">开始使用</h2><ol className="mt-4 grid gap-3 md:grid-cols-3">{[
-      { title: '添加上游平台', detail: '填写地址与真实 API Key', done: ready.length > 0, action: () => navigate('/platforms?new=1') },
-      { title: '确认可用模型', detail: '获取列表或手动填写模型', done: models > 0, action: () => navigate('/models') },
-      { title: '接入你的应用', detail: '复制本地地址与接入 Key', done: running, action: () => navigate('/proxy') }
-    ].map((step, index) => <li key={step.title}><button onClick={step.action} className="flex w-full items-start gap-3 rounded-lg p-2 text-left hover:bg-bg-secondary"><span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full border border-border text-xs text-accent">{step.done ? <CheckCircle2 className="h-4 w-4" /> : index + 1}</span><span><span className="block text-sm">{step.title}</span><span className="mt-1 block text-xs text-text-muted">{step.detail}</span></span></button></li>)}</ol></section>}
-    <section className="stat-strip my-6" aria-label="当前配置与保留日志统计"><StatCard label="可用上游平台" value={ready.length} icon={<Network />} trend={`${data.platforms.length} 个平台已配置`} /><StatCard label="可路由模型" value={models} icon={<Boxes />} trend="跨平台去重后数量" /><StatCard label="保留请求记录" value={formatCount(logs.length)} icon={<Activity />} trend={logs.length ? `成功率 ${Math.round(success / logs.length * 100)}%` : '尚未收到请求'} /><StatCard label="保留日志 Token" value={formatCount(logs.reduce((sum, log) => sum + log.promptTokens + log.completionTokens, 0))} icon={<Server />} trend="仅统计当前保留日志" /></section>
-    <div className="grid items-start gap-6 xl:grid-cols-[1.2fr_1fr]">
-      <section><div className="section-heading"><h2>最近请求</h2><Button variant="ghost" size="sm" onClick={() => navigate('/logs')}>查看全部<ArrowRight className="h-3.5 w-3.5" /></Button></div><div className="card overflow-hidden">{!logs.length ? <EmptyState icon={<Activity className="h-6 w-6" />} title="等待第一条请求" description={data.proxy.logRequests ? '从你的应用调用本地代理后，这里会显示路由结果、状态和耗时。' : '请求日志已关闭。可在代理服务设置中开启记录。'} action={!data.proxy.logRequests ? <Button variant="secondary" size="sm" onClick={() => navigate('/proxy')}>开启日志</Button> : undefined} /> : logs.slice(0, 5).map((log) => <button key={log.id} onClick={() => navigate(`/logs?search=${encodeURIComponent(log.model || log.path)}`)} className="flex w-full items-center justify-between gap-3 border-b border-border/60 p-4 text-left last:border-b-0 hover:bg-bg-tertiary"><div className="min-w-0"><p className="truncate text-sm font-medium">{log.model || log.path}</p><p className="mt-1 truncate text-xs text-text-muted">{log.platformName || '未匹配平台'} / {log.keyLabel || '未使用密钥'}</p></div><div className="flex flex-shrink-0 items-center gap-3"><span className="text-xs text-text-muted">{formatDuration(log.duration)}</span><Badge variant={log.statusCode >= 200 && log.statusCode < 300 ? 'success' : 'danger'}>{log.statusCode || '连接失败'}</Badge></div></button>)}</div></section>
-      <section><div className="section-heading"><h2>接入信息</h2><Button variant="ghost" size="sm" onClick={() => navigate('/settings')}>预览路由<ArrowRight className="h-3.5 w-3.5" /></Button></div><Card><p className="mb-2 text-xs text-text-muted">OpenAI / Responses SDK 地址</p><div className="credential-row"><code>{url}/v1</code><CopyButton text={`${url}/v1`} /></div><p className="mb-2 mt-4 text-xs text-text-muted">Anthropic SDK / Gemini 基础地址</p><div className="credential-row"><code>{url}</code><CopyButton text={url} /></div><p className="mt-4 text-xs leading-relaxed text-text-muted">四种格式共用同一个接入 Key；Keyhide 会按平台设置自动转换协议。查看代理服务可复制凭证与调用示例。</p><Button variant="secondary" className="mt-5 w-full" onClick={() => navigate('/proxy')}><KeyRound className="h-4 w-4" />查看接入凭证</Button></Card></section>
+  const success = logs.filter((log) => log.statusCode >= 200 && log.statusCode < 300 && !log.error).length
+  const preferred = ready.find((platform) => platform.id === data.settings.defaultPlatformId) || ready[0]
+  const model = modelNames.includes(selectedModel) ? selectedModel : (preferred && publicNames.get(preferred.id)?.[0]) || modelNames[0]
+  const routeName = data.settings.routeMode === 'by-model' ? '按模型精确匹配' : data.settings.routeMode === 'by-path' ? '默认平台转发' : '自动选择匹配平台'
+  const defaultPlatform = data.platforms.find(platform => platform.id === data.settings.defaultPlatformId)
+  const configureModel = () => {
+    const target = model && modelConfigurationTarget(data, model)
+    navigate(target ? `/models?${new URLSearchParams({ platform: target.platformId, model: target.model })}` : '/models')
+  }
+  return <div className="page-shell dashboard-shell">
+    <PageHeader title="工作台" description="连接应用、管理上游，随时掌握本地服务的运行情况。" action={<>
+      <section className="dashboard-service-control" aria-label="本地服务状态"><Badge variant={running ? 'success' : 'default'}>{running ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Circle className="h-3.5 w-3.5" />}{running ? '服务运行中' : '服务已停止'}</Badge><Button variant={running ? 'secondary' : 'primary'} loading={busy} disabled={!running && !ready.length} onClick={() => void (running ? stop() : start())}>{running ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}{running ? '停止服务' : '启动服务'}</Button></section>
+      <Button variant="ghost" onClick={() => navigate('/platforms?new=1')}><Plus className="h-3.5 w-3.5" />添加平台</Button>
+    </>} />
+    <section className="stat-strip dashboard-snapshot" aria-label="当前配置与保留日志统计"><StatCard label="可用上游平台" value={ready.length} icon={<Network />} trend={`${keys} 个可用 Key`} /><StatCard label="可路由模型" value={modelNames.length} icon={<Boxes />} trend="公开名称，跨平台去重" /><StatCard label="保留请求记录" value={formatCount(logs.length)} icon={<Activity />} trend={logs.length ? `成功率 ${Math.round(success / logs.length * 100)}%` : '等待第一条请求'} /><StatCard label="保留日志 Token" value={formatCount(logs.reduce((sum, log) => sum + log.promptTokens + log.completionTokens, 0))} icon={<Server />} trend="仅统计当前保留日志" /></section>
+    {!ready.length && <div className="dashboard-setup-notice"><Network className="h-4 w-4" /><p>先添加一个已启用、含有可用 Key 的上游平台，再启动服务。</p><Button variant="secondary" size="sm" onClick={() => navigate('/platforms?new=1')}>配置上游平台</Button></div>}
+    <ConnectionDetails compact data={data} format={format} onFormatChange={setFormat} model={model} models={modelNames} onModelChange={setSelectedModel} onChooseModel={configureModel} />
+    <div className="dashboard-activity-grid">
+      <section className="card dashboard-requests" aria-label="最近请求"><div className="section-heading"><div><h2>最近请求</h2><p className="dashboard-section-subtitle">{`最近 ${recentLimit} 条记录，点击查看完整日志。`}</p></div><Button variant="ghost" size="sm" onClick={() => navigate('/logs')}>全部日志<ArrowUpRight className="h-3.5 w-3.5" /></Button></div>
+        {!logs.length ? <div className="dashboard-request-empty"><Activity className="h-7 w-7" /><h3>等待第一条请求</h3><p>{data.proxy.logRequests ? running ? '从应用调用本地地址后，这里会显示请求结果。' : '先复制接入信息并启动服务，再从应用发起请求。' : '请求日志已关闭，开启后可在这里查看请求。'}</p>{!data.proxy.logRequests && <Button variant="secondary" size="sm" onClick={() => navigate('/proxy?tab=service')}>开启日志</Button>}</div> : <div className="dashboard-request-list">{logs.slice(0, recentLimit).map(log => <button key={log.id} onClick={() => navigate(`/logs?search=${encodeURIComponent(log.model || log.path)}`)} className="dashboard-request-row" aria-label={`查看 ${log.model || log.path} 的请求日志`}>
+          <div className="dashboard-request-identity"><span>{log.model || log.path}</span><span>{log.platformName || '未匹配平台'}{log.keyLabel ? ` · ${log.keyLabel}` : ''}</span></div>
+          <span className="dashboard-request-protocol">{PROTOCOL_SHORT_LABELS[log.format]}{log.upstreamProtocol && log.upstreamProtocol !== log.format ? ` / ${PROTOCOL_SHORT_LABELS[log.upstreamProtocol]}` : ''}</span><span className="dashboard-request-duration">{formatDuration(log.duration)}</span><Badge variant={log.statusCode >= 200 && log.statusCode < 300 && !log.error ? 'success' : 'danger'}>{log.statusCode || '连接失败'}</Badge>
+        </button>)}</div>}
+      </section>
+      <section className="card dashboard-route" aria-label="当前路由与可用平台"><div className="section-heading"><h2>当前路由</h2><Button variant="ghost" size="sm" onClick={() => navigate('/settings')} aria-label="配置路由规则"><Settings2 className="h-4 w-4" /></Button></div>
+        <dl className="dashboard-route-rule"><div><dt>匹配规则</dt><dd>{routeName}</dd></div><div><dt>默认平台</dt><dd>{defaultPlatform?.name || '未指定'}</dd></div></dl>
+        <div className="dashboard-route-actions"><Button variant="secondary" size="sm" onClick={() => navigate('/settings')}>预览路由</Button><Button variant="ghost" size="sm" onClick={() => navigate('/proxy?tab=service')}>服务设置</Button></div>
+        <div className="dashboard-platform-heading"><h3>可用上游</h3><span>{ready.length} 个平台</span></div>
+        {ready.length ? <div className="dashboard-platforms">{ready.slice(0, 3).map(platform => <button key={platform.id} onClick={() => navigate(`/platforms?selected=${encodeURIComponent(platform.id)}`)} aria-label={`管理平台 ${platform.name}`} className="dashboard-platform"><span className="dashboard-platform-icon"><Network className="h-4 w-4" /></span><span className="dashboard-platform-name"><strong>{platform.name}</strong><span>{PROTOCOL_SHORT_LABELS[platform.upstreamProtocol]} · {platform.models.length} 个真实模型</span></span><ArrowUpRight className="h-3.5 w-3.5" /></button>)}</div> : <p className="dashboard-route-empty">尚无可用上游。平台和 Key 就绪后，客户端可选择任意公共接口。</p>}
+        {ready.length > 3 && <Button variant="ghost" size="sm" className="mt-2 self-start" onClick={() => navigate('/platforms')}>其余 {ready.length - 3} 个平台</Button>}
+      </section>
     </div>
   </div>
 }

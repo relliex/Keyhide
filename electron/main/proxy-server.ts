@@ -1,7 +1,7 @@
-import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyReply } from 'fastify'
-import cors from '@fastify/cors'
+import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify'
 import { randomBytes, timingSafeEqual } from 'crypto'
 import { pipeline } from 'stream/promises'
+import { Transform } from 'stream'
 import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders } from 'http'
 import { gunzipSync, inflateSync, brotliDecompressSync, createGunzip, createInflate, createBrotliDecompress } from 'zlib'
 import type { RequestLog, UpstreamPlatform, UpstreamKey, ApiProtocol, LogProtocol } from '../shared/types'
@@ -9,10 +9,13 @@ import { loadData, addLog, updatePlatformModels, setProxyRunning, setProxyStarti
 import { validateId, validateModels } from './config-validation'
 import { selectUpstream, selectKey, markKeySuccess, markKeyError, recordPartialUsage, getAllAvailableModels, selectionIdentity, previewRoute, type RoutePreview, type SelectionResult } from './upstream/manager'
 import { BACKEND_VERSION, buildUpstreamHeaders, buildUpstreamUrl, splitProxyPath, stripClientCredentialQuery, responseHeaders, openUpstream, collectResponse, canRetry, retryAfterMilliseconds, hasQuotaError, UpstreamTimeoutError, ClientAbortError, type SplitProxyPath } from './upstream/http'
-import { requestMetadata, UsageTracker, type TokenUsage } from './upstream/usage'
+import { requestMetadata, responseTokenUsage, UsageTracker, type TokenUsage } from './upstream/usage'
+import { boundedErrorMessage, classifyUpstreamError, decodeBoundedErrorBody, isQuotaError, UpstreamResponseError, type ErrorMessageRedactor } from './upstream/errors'
 import { detectGenerationProtocol, geminiModelAction, retargetSameProtocolPath, targetGenerationPath, PROTOCOL_LABELS } from '../shared/protocols'
-import { decodeRequest, encodeRequest, decodeResponse, encodeResponse, decodeError, encodeErrorBody, pipeConvertedStream, aggregateStream, ProtocolConversionError, usageTotal, type IRRequest, type IRResponse, type IRUsage, type IRStreamEvent } from './protocols/index'
+import { decodeRequest, encodeRequestWithContext, decodeResponse, encodeResponse, decodeError, encodeErrorBody, pipeConvertedStream, aggregateStream, ProtocolConversionError, usageTotal, type IRRequest, type IRResponse, type IRUsage, type IRStreamEvent, type ToolNameMapper } from './protocols/index'
 import { createStreamEncoder } from './protocols/stream'
+import { retargetJsonModel } from './model-body'
+import { configuredContextTokens } from '../shared/model-context'
 
 let server: FastifyInstance | null = null
 let starting: Promise<{ success: boolean; message: string }> | null = null
@@ -45,7 +48,11 @@ function validateApiKey(req: FastifyRequest): boolean {
   const apiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : undefined
   const googleKey = typeof req.headers['x-goog-api-key'] === 'string' ? req.headers['x-goog-api-key'].trim() : undefined
   let queryKey: string | undefined
-  try { queryKey = new URL(req.url, 'http://localhost').searchParams.get('key') || undefined } catch { queryKey = undefined }
+  try {
+    for (const [name, value] of new URL(req.url, 'http://localhost').searchParams) {
+      if (name.toLowerCase() === 'key' && value) queryKey ||= value
+    }
+  } catch { queryKey = undefined }
   const supplied = Buffer.from(bearer || apiKey || googleKey || queryKey || '')
   const expected = Buffer.from(loadData().proxy.maskedApiKey)
   return supplied.length === expected.length && timingSafeEqual(supplied, expected)
@@ -56,21 +63,66 @@ function logSecrets(selection: SelectionResult | null = null): string[] {
   return [...new Set([data.proxy.maskedApiKey, ...data.platforms.flatMap((platform) => [...platform.keys.map((key) => key.key), ...Object.values(platform.customHeaders)]), ...(selection ? [selection.key.key, ...Object.values(selection.platform.customHeaders)] : [])])].filter(Boolean).sort((a, b) => b.length - a.length)
 }
 
-function redactText(text: string, secrets: string[]): string {
+function encodeLogComponent(text: string): string {
+  // Configuration accepts lone UTF-16 surrogates. Match URLSearchParams' repair
+  // without ever allowing optional log encoding to throw URIError.
+  return encodeURIComponent(text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (part) => part.length === 2 ? part : '�'))
+}
+
+/** Longest suffix matching a credential prefix, with linear work and no retained cache. */
+function clippedSecretLength(text: string, secret: string): number {
+  if (secret.length < 2) return 0
+  const prefix = new Uint32Array(secret.length)
+  for (let index = 1, matched = 0; index < secret.length; index++) {
+    while (matched && secret[index] !== secret[matched]) matched = prefix[matched - 1]
+    if (secret[index] === secret[matched]) matched++
+    prefix[index] = matched
+  }
+  let matched = 0
+  const tail = text.slice(-(secret.length - 1))
+  for (let index = 0; index < tail.length; index++) {
+    const char = tail[index]
+    while (matched && char !== secret[matched]) matched = prefix[matched - 1]
+    if (char === secret[matched]) matched++
+  }
+  return matched
+}
+
+function redactText(text: string, secrets: string[], truncated = false): string {
+  const replace = (value: string, insensitive = false): void => {
+    const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    text = insensitive ? text.replace(new RegExp(escaped, 'gi'), '[REDACTED]') : text.split(value).join('[REDACTED]')
+    if (truncated && !text.endsWith('[REDACTED]')) {
+      // A byte-bounded UTF-8 capture can finish inside a character. Disregard
+      // decoder replacement characters only when a preceding key prefix matches.
+      const repairedTail = /�+$/.exec(text)?.[0].length || 0
+      const captured = repairedTail ? text.slice(0, -repairedTail) : text
+      const length = clippedSecretLength(insensitive ? captured.toLowerCase() : captured, insensitive ? value.toLowerCase() : value)
+      if (length) text = text.slice(0, -(length + repairedTail)) + '[REDACTED]'
+    }
+  }
   for (const secret of secrets) {
-    text = text.split(secret).join('[REDACTED]')
-    const encoded = encodeURIComponent(secret)
+    replace(secret)
+    const jsonEncoded = JSON.stringify(secret).slice(1, -1)
+    if (jsonEncoded !== secret) replace(jsonEncoded)
+    const encoded = encodeLogComponent(secret)
     if (encoded !== secret) {
-      const escaped = encoded.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      text = text.replace(new RegExp(escaped, 'gi'), '[REDACTED]')
-      text = text.split(encoded.replace(/%20/g, '+')).join('[REDACTED]')
+      replace(encoded, true)
+      replace(encoded.replace(/%20/g, '+'), true)
     }
   }
   return text
 }
 
-function redactError(error: unknown): string {
-  return redactText(error instanceof Error ? error.message : String(error), logSecrets()).slice(0, 4096)
+function messageRedactor(selection: SelectionResult | null = null): ErrorMessageRedactor {
+  return (text, truncated) => {
+    try { return redactText(text, logSecrets(selection), truncated) }
+    catch { return '错误摘要不可用' } // Fail closed if optional diagnostic metadata is unavailable.
+  }
+}
+function redactError(error: unknown, selection: SelectionResult | null = null): string {
+  try { return boundedErrorMessage(error instanceof Error ? error.message : String(error), messageRedactor(selection)) }
+  catch { return '错误摘要不可用' }
 }
 
 function logPath(path: string, secrets: string[]): string {
@@ -79,32 +131,57 @@ function logPath(path: string, secrets: string[]): string {
   const sensitive = /^(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|credentials?|password|secret|signature|client[-_]?secret)$/i
   const query = [...new URLSearchParams(path.slice(index + 1))].map(([name, value]) => {
     const redacted = sensitive.test(name) ? '[REDACTED]' : redactText(value, secrets)
-    return `${encodeURIComponent(redactText(name, secrets))}=${encodeURIComponent(redacted).replace(/%5BREDACTED%5D/g, '[REDACTED]')}`
+    return `${encodeLogComponent(redactText(name, secrets))}=${encodeLogComponent(redacted).replace(/%5BREDACTED%5D/g, '[REDACTED]')}`
   }).join('&')
   return `${redactText(path.slice(0, index), secrets)}?${query}`.slice(0, 16384)
 }
 
 function logRequest(req: FastifyRequest, selection: SelectionResult | null, model: string, format: LogProtocol, statusCode: number, start: number, stream: boolean, error: string | null, tokens: TokenUsage = { prompt: 0, completion: 0 }): void {
-  try { emitData?.() } catch (failure) { console.error('Could not refresh proxy statistics:', failure) }
-  if (!loadData().proxy.logRequests) return
-  const secrets = logSecrets(selection)
-  const log: RequestLog = {
-    id: randomBytes(12).toString('hex'), timestamp: Date.now(), method: redactText(req.method, secrets).slice(0, 32), path: logPath(req.url, secrets),
-    format, model: redactText(model, secrets).slice(0, 512),
-    resolvedModel: redactText(selection?.resolvedModel || '', secrets).slice(0, 512),
-    upstreamProtocol: selection?.platform.upstreamProtocol,
-    platformId: selection && secrets.includes(selection.platform.id) ? '[REDACTED]' : selection?.platform.id || '', platformName: redactText(selection?.platform.name || '', secrets).slice(0, 256),
-    keyLabel: redactText(selection?.key.label || '', secrets).slice(0, 256), statusCode, duration: Math.max(0, Date.now() - start),
-    promptTokens: tokens.prompt, completionTokens: tokens.completion, stream,
-    error: error ? redactText(error, secrets).slice(0, 4096) : null, clientIp: req.ip || ''
+  // Include metadata, redaction and construction in the optional-log boundary,
+  // not just persistence/callbacks after the response has already completed.
+  try {
+    try { emitData?.() } catch (failure) { console.error('Could not refresh proxy statistics:', failure) }
+    if (!loadData().proxy.logRequests) return
+    const secrets = logSecrets(selection)
+    const log: RequestLog = {
+      id: randomBytes(12).toString('hex'), timestamp: Date.now(), method: redactText(req.method, secrets).slice(0, 32), path: logPath(req.url, secrets),
+      format, model: redactText(model, secrets).slice(0, 512),
+      resolvedModel: redactText(selection?.resolvedModel || '', secrets).slice(0, 512),
+      upstreamProtocol: selection?.platform.upstreamProtocol,
+      platformId: selection && secrets.includes(selection.platform.id) ? '[REDACTED]' : selection?.platform.id || '', platformName: redactText(selection?.platform.name || '', secrets).slice(0, 256),
+      keyLabel: redactText(selection?.key.label || '', secrets).slice(0, 256), statusCode, duration: Math.max(0, Date.now() - start),
+      promptTokens: tokens.prompt, completionTokens: tokens.completion, stream,
+      error: error ? boundedErrorMessage(error, (text, truncated) => redactText(text, secrets, truncated)) : null, clientIp: req.ip || ''
+    }
+    addLog(log); emitLog?.(log)
+  } catch (failure) {
+    try { console.error('Failed to record proxy request:', failure) } catch { /* Diagnostics must also remain optional. */ }
   }
-  // Logging/callback failures must not corrupt an otherwise valid streamed response.
-  try { addLog(log); emitLog?.(log) } catch (failure) { console.error('Failed to record proxy request:', failure) }
 }
 
 function requestFormat(path: string): LogProtocol {
   const pathname = path.split('?')[0]
   return /^\/v1\/(?:messages(?:\/|$)|complete(?:\/|$))/.test(pathname) ? 'anthropic' : 'openai-chat'
+}
+
+/** Infer the actual client endpoint even before a body parser or route handler runs. */
+function clientProtocol(req: FastifyRequest): ApiProtocol {
+  try {
+    const path = splitProxyPath(stripClientCredentialQuery(req.url))
+    return detectGenerationProtocol(path.upstreamPath.split('?')[0]) || path.namespaceProtocol || (requestFormat(path.upstreamPath) === 'anthropic' ? 'anthropic' : 'openai-chat')
+  } catch { return 'openai-chat' }
+}
+
+function localErrorBody(protocol: ApiProtocol, status: number, message: string, type: string): Record<string, unknown> {
+  // Local failures have no upstream status to preserve. Supply Google's native
+  // status explicitly without changing the shared provider error codec.
+  const nativeStatus: Record<number, string> = {
+    400: 'INVALID_ARGUMENT', 401: 'UNAUTHENTICATED', 403: 'PERMISSION_DENIED', 404: 'NOT_FOUND',
+    405: 'UNIMPLEMENTED', 408: 'DEADLINE_EXCEEDED', 409: 'ABORTED', 413: 'RESOURCE_EXHAUSTED',
+    415: 'INVALID_ARGUMENT', 422: 'INVALID_ARGUMENT', 429: 'RESOURCE_EXHAUSTED', 499: 'CANCELLED',
+    500: 'INTERNAL', 501: 'UNIMPLEMENTED', 502: 'UNAVAILABLE', 503: 'UNAVAILABLE', 504: 'DEADLINE_EXCEEDED'
+  }
+  return encodeErrorBody(protocol, status, { message, type, ...(protocol === 'gemini' ? { code: nativeStatus[status] || (status < 500 ? 'INVALID_ARGUMENT' : 'INTERNAL') } : {}) })
 }
 
 export function previewProxyRoute(input: { model: string; path: string; format?: LogProtocol }): RoutePreview {
@@ -122,6 +199,12 @@ export function previewProxyRoute(input: { model: string; path: string; format?:
   }
 }
 
+function capturedError(protocol: ApiProtocol, status: number, body: Buffer, headers: IncomingHttpHeaders, selection: SelectionResult) {
+  const decoded = decodeBoundedErrorBody(body, headers['content-encoding'])
+  const detail = decodeError(protocol, status, decoded || Buffer.alloc(0), String(headers['content-type'] || ''), messageRedactor(selection))
+  return { detail, summary: `HTTP ${status}: ${detail.message}`, quota: isQuotaError(detail) }
+}
+
 function responseProtocolFor(path: string): ApiProtocol | null {
   return detectGenerationProtocol(path.split('?')[0])
 }
@@ -129,13 +212,9 @@ function responseProtocolFor(path: string): ApiProtocol | null {
 function patchModelBody(body: Buffer | null, model: string, requested: string): Buffer | null {
   if (!body || model === requested) return body
   try {
-    const parsed = JSON.parse(body.toString('utf8'))
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
-    if (typeof parsed.model !== 'string') return body
-    parsed.model = model
-    return Buffer.from(JSON.stringify(parsed))
-  } catch {
-    throw new ConversionRequestError('模型改名需要 JSON 请求体，且 body 必须是 JSON 对象')
+    return retargetJsonModel(body, model)
+  } catch (error) {
+    throw new ConversionRequestError(error instanceof Error ? error.message : '模型改名需要有效 JSON 对象')
   }
 }
 
@@ -162,21 +241,43 @@ function streamSource(response: IncomingMessage): AsyncIterable<Buffer | string>
   if (!encoding || encoding === 'identity') return response
   const decoder = encoding === 'gzip' ? createGunzip() : encoding === 'deflate' ? createInflate() : encoding === 'br' ? createBrotliDecompress() : null
   if (!decoder) throw new ConversionUpstreamError(`不支持压缩编码 ${encoding}`)
+  const onResponseError = (error: Error): void => { decoder.destroy(error) }
+  const onResponseAborted = (): void => { decoder.destroy(new ConversionUpstreamError('上游压缩流意外中断')) }
+  response.once('error', onResponseError)
+  response.once('aborted', onResponseAborted)
+  decoder.once('close', () => {
+    response.removeListener('error', onResponseError)
+    response.removeListener('aborted', onResponseAborted)
+    response.unpipe(decoder)
+    if (!response.complete) response.destroy()
+  })
   response.pipe(decoder)
   return decoder
 }
 
+async function* observeConvertedSource(source: AsyncIterable<Buffer | string>, onUsage: (tokens: TokenUsage) => void): AsyncGenerator<Buffer | string> {
+  const tracker = new UsageTracker('text/event-stream')
+  try {
+    for await (const chunk of source) {
+      tracker.observe(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+      onUsage({ ...tracker.tokens })
+      yield chunk
+    }
+  } finally { onUsage({ ...tracker.finish() }) }
+}
+
 function tokenUsageFromIR(usage: IRUsage): TokenUsage {
-  return { prompt: usageTotal(usage), completion: usage.output }
+  return { prompt: usage.input + (usage.cacheRead || 0) + (usage.cacheWrite || 0), completion: usage.output }
 }
 
 async function writeFrame(reply: FastifyReply, frame: string, signal: AbortSignal): Promise<void> {
-  if (reply.raw.destroyed || signal.aborted) throw new ClientAbortError()
+  if (reply.raw.destroyed || reply.raw.writableEnded || signal.aborted) throw new ClientAbortError()
   if (reply.raw.write(frame)) return
   await new Promise<void>((resolve, reject) => {
     const cleanup = (): void => {
       reply.raw.removeListener('drain', onDrain)
       reply.raw.removeListener('close', onClose)
+      reply.raw.removeListener('error', onClose)
       signal.removeEventListener('abort', onAbort)
     }
     const onDrain = (): void => { cleanup(); resolve() }
@@ -184,11 +285,12 @@ async function writeFrame(reply: FastifyReply, frame: string, signal: AbortSigna
     const onAbort = (): void => { cleanup(); reject(new ClientAbortError()) }
     reply.raw.once('drain', onDrain)
     reply.raw.once('close', onClose)
+    reply.raw.once('error', onClose)
     signal.addEventListener('abort', onAbort, { once: true })
   })
 }
 
-async function writeSyntheticStream(reply: FastifyReply, protocol: ApiProtocol, response: IRResponse, model: string, signal: AbortSignal): Promise<void> {
+function buildSyntheticStreamFrames(protocol: ApiProtocol, response: IRResponse, model: string): string[] {
   const encoder = createStreamEncoder(protocol, model)
   const events: IRStreamEvent[] = [{ type: 'start', id: response.id, model: response.model, usage: response.usage }]
   const parts: { type: 'text' | 'tool'; index: number; part: any }[] = []
@@ -204,9 +306,10 @@ async function writeSyntheticStream(reply: FastifyReply, protocol: ApiProtocol, 
     }
   }
   events.push({ type: 'finish', stopReason: response.stopReason, usage: response.usage })
-  for (const event of events) for (const frame of encoder.push(event)) await writeFrame(reply, frame, signal)
-  for (const frame of encoder.end()) await writeFrame(reply, frame, signal)
-  reply.raw.end()
+  const frames: string[] = []
+  for (const event of events) frames.push(...encoder.push(event))
+  frames.push(...encoder.end())
+  return frames
 }
 
 async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -223,7 +326,7 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
     return
   }
   const metadata = requestMetadata(body, String(req.headers['content-type'] || ''), path.upstreamPath)
-  const downstream = responseProtocolFor(path.upstreamPath)
+  const downstream = req.method === 'POST' ? responseProtocolFor(path.upstreamPath) : null
   // 实际端点格式优先于入口前缀：入口只是接入提示，任意下游格式都应能自动转换到上游协议。
   const format: LogProtocol = downstream || path.namespaceProtocol || requestFormat(path.upstreamPath)
   const controller = new AbortController()
@@ -239,6 +342,7 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
   let statusCode = 503
   let reportedError: string | null = null
   let usage: TokenUsage = { prompt: 0, completion: 0 }
+  const completedAttemptUsage: TokenUsage = { prompt: 0, completion: 0 }
   let keyRecorded = false
   const remainingTime = (): number => data.proxy.timeout - (Date.now() - start)
   const getIR = (): IRRequest => {
@@ -262,6 +366,9 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
       if (controller.signal.aborted) throw new ClientAbortError()
       selection = selectUpstream(metadata.model, data.settings.routeMode, data.settings.defaultPlatformId, path.platformId, excluded)
       if (!selection) break
+      completedAttemptUsage.prompt += usage.prompt
+      completedAttemptUsage.completion += usage.completion
+      usage = { prompt: 0, completion: 0 }
       keyRecorded = false
       excluded.add(selectionIdentity(selection))
       const { platform, key } = selection
@@ -273,6 +380,7 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
       upstreamFailed = false
       let targetPath = path.upstreamPath
       let outBody: Buffer | null = body
+      let toolNames: ToolNameMapper | undefined
       if (downstream) {
         if (!converting) {
           if (upstreamProtocol === 'gemini' && resolvedModel !== metadata.model) targetPath = retargetSameProtocolPath(path.upstreamPath, upstreamProtocol, resolvedModel)
@@ -283,18 +391,34 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
           const request = { ...getIR(), model: resolvedModel, stream: true }
           targetPath = targetGenerationPath(upstreamProtocol, resolvedModel, true)
           try {
-            outBody = Buffer.from(JSON.stringify(encodeRequest(upstreamProtocol, request)))
+            const encoded = encodeRequestWithContext(upstreamProtocol, request)
+            outBody = Buffer.from(JSON.stringify(encoded.body))
+            toolNames = encoded.toolNames
           } catch (error) {
             if (error instanceof ProtocolConversionError) throw new ConversionRequestError(error.message)
             throw error
           }
         }
+      } else if (resolvedModel !== metadata.model) {
+        // Model-bearing support endpoints also need alias retargeting, but must not
+        // enter generation conversion or reserialize unrelated native payloads.
+        const pathname = path.upstreamPath.split('?')[0]
+        if (geminiModelAction(pathname)) {
+          targetPath = retargetSameProtocolPath(path.upstreamPath, 'gemini', resolvedModel)
+        } else if (req.method === 'POST' && pathname === '/v1/messages/count_tokens') {
+          outBody = patchModelBody(body, resolvedModel, metadata.model)
+        } else if (['GET', 'HEAD'].includes(req.method) && /^\/v1\/models\/[^/]+$/.test(pathname)) {
+          const query = path.upstreamPath.slice(pathname.length)
+          targetPath = `/v1/models/${encodeURIComponent(resolvedModel)}${query}`
+        }
       }
+      let upstreamResponse: IncomingMessage | undefined
       try {
         const target = buildUpstreamUrl(platform.baseUrl, targetPath)
         const headers = buildUpstreamHeaders(platform, key, req.headers, outBody, converting)
         const upstream = await openUpstream(converting ? 'POST' : req.method, target, headers, outBody, remaining, controller.signal)
         const response = upstream.response
+        upstreamResponse = response
         upstreamFailed = false
         response.once('error', () => { upstreamFailed = true })
         response.once('aborted', () => { upstreamFailed = true })
@@ -308,64 +432,96 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
           const timer = setTimeout(() => response.destroy(new UpstreamTimeoutError()), Math.max(1, remainingTime()))
           try { errorBody = await collectResponse(response, ERROR_CAPTURE_LIMIT) } catch { response.destroy() }
           finally { clearTimeout(timer); upstream.release() }
-          markKeyError(platform.id, key.id, `HTTP ${statusCode}`, statusCode, retryAfterMilliseconds(response.headers['retry-after']), hasQuotaError(errorBody), key.key)
+          const failure = capturedError(upstreamProtocol, statusCode, errorBody, response.headers, selection)
+          markKeyError(platform.id, key.id, redactError(failure.summary, selection), statusCode, retryAfterMilliseconds(response.headers['retry-after']), failure.quota, key.key)
           keyRecorded = true
           continue
         }
 
         if (converting && downstream) {
-          keyRecorded = true
           if (statusCode >= 400 && statusCode !== 499) {
             let errorBody: Buffer = Buffer.alloc(0)
             try { errorBody = await collectWithTimeout(response, ERROR_CAPTURE_LIMIT, remainingTime()) } catch { response.destroy() }
             finally { upstream.release() }
-            let decodedBody = errorBody
-            try { decodedBody = decodeModelResponse(errorBody, response.headers['content-encoding']) } catch { /* 保留原始错误正文 */ }
-            const decoded = decodeError(upstreamProtocol, statusCode, decodedBody, upstreamContentType)
-            reportedError = decoded.message ? `HTTP ${statusCode}: ${decoded.message}` : `HTTP ${statusCode}`
-            const payload = encodeErrorBody(downstream, statusCode, decoded)
+            const failure = capturedError(upstreamProtocol, statusCode, errorBody, response.headers, selection)
+            reportedError = failure.summary
+            const payload = encodeErrorBody(downstream, statusCode, failure.detail)
             writeHead(reply, statusCode, convertedHeaders(response.headers, 'json'))
             reply.raw.end(JSON.stringify(payload))
-            markKeyError(platform.id, key.id, reportedError, statusCode, retryAfterMilliseconds(response.headers['retry-after']), hasQuotaError(decodedBody), key.key)
+            markKeyError(platform.id, key.id, redactError(reportedError, selection), statusCode, retryAfterMilliseconds(response.headers['retry-after']), failure.quota, key.key)
+            keyRecorded = true
             return
+          }
+          if (statusCode < 200 || statusCode >= 300) {
+            response.destroy()
+            upstream.release()
+            throw new ConversionUpstreamError(`上游 ${upstreamProtocol} 返回 HTTP ${statusCode}，不是有效生成响应`)
           }
           const wantsStream = stream
           const upstreamIsSSE = /text\/event-stream/i.test(upstreamContentType)
           if (wantsStream && upstreamIsSSE) {
+            // Validate Content-Encoding decompression before committing HTTP 200 headers.
+            let decodedSource: AsyncIterable<Buffer | string>
+            try {
+              decodedSource = streamSource(response)
+            } catch (error) {
+              response.destroy()
+              upstream.release()
+              throw error
+            }
             const headers = convertedHeaders(response.headers, 'sse')
             writeHead(reply, statusCode, headers)
             let result: Awaited<ReturnType<typeof pipeConvertedStream>> | null = null
             try {
               result = await pipeConvertedStream({
-                source: streamSource(response as any), upstreamProtocol, downstreamProtocol: downstream, model: resolvedModel,
+                source: observeConvertedSource(decodedSource, (tokens) => { usage = tokens }), upstreamProtocol, downstreamProtocol: downstream, model: resolvedModel,
+                redactMessage: messageRedactor(selection),
+                toolNames,
                 write: (frame) => writeFrame(reply, frame, controller.signal)
               })
             } catch (error) {
               if (error instanceof ClientAbortError || controller.signal.aborted) throw new ClientAbortError()
               if (error instanceof ProtocolConversionError) throw new ConversionUpstreamError(error.message)
+              // Headers are already sent; emit a protocol-formatted SSE error frame and close cleanly with end().
+              const detail = { message: redactError(error, selection), status: error instanceof UpstreamTimeoutError ? 504 : 502 }
+              const fallbackEncoder = createStreamEncoder(downstream, resolvedModel)
+              try {
+                for (const frame of fallbackEncoder.push({ type: 'error', message: detail.message, status: detail.status })) {
+                  await writeFrame(reply, frame, controller.signal)
+                }
+                if (!reply.raw.destroyed && !reply.raw.writableFinished) reply.raw.end()
+              } catch { /* client already gone */ }
               throw error
-            } finally { upstream.release() }
+            } finally { upstream.release(); if (!response.complete) response.destroy() }
             if (!result) throw new ConversionUpstreamError('上游流转换失败')
             if (result.error) {
-              statusCode = 502
-              reportedError = result.error
-              markKeyError(platform.id, key.id, reportedError, 502, undefined, false, key.key)
+              const detail = result.errorDetail || { message: result.error }
+              statusCode = classifyUpstreamError(detail).status
+              reportedError = redactError(detail.message, selection)
+              recordPartialUsage(platform.id, key.id, Math.max(usage.prompt + usage.completion, usageTotal(result.usage)), key.key)
+              // Do not penalize or disable a healthy upstream Key when failure came from local protocol conversion.
+              if (!result.localConversionError) {
+                markKeyError(platform.id, key.id, reportedError, statusCode, retryAfterMilliseconds(response.headers['retry-after']), isQuotaError(detail), key.key)
+              }
             } else {
               markKeySuccess(platform.id, key.id, usageTotal(result.usage), key.key)
             }
-            usage = tokenUsageFromIR(result.usage)
+            keyRecorded = true
+            usage = { prompt: Math.max(usage.prompt, tokenUsageFromIR(result.usage).prompt), completion: Math.max(usage.completion, result.usage.output) }
+            if (!response.complete) response.destroy()
             if (!reply.raw.writableFinished) reply.raw.end()
             return
           }
           if (!wantsStream && upstreamIsSSE) {
             let aggregated: IRResponse
+            const aggregateTimer = setTimeout(() => response.destroy(new UpstreamTimeoutError()), Math.max(1, remainingTime()))
             try {
-              aggregated = await aggregateStream(upstreamProtocol, streamSource(response), resolvedModel)
+              aggregated = await aggregateStream(upstreamProtocol, observeConvertedSource(streamSource(response), (tokens) => { usage = tokens }), resolvedModel, messageRedactor(selection), toolNames)
             } catch (error) {
               if (error instanceof ClientAbortError || controller.signal.aborted) throw new ClientAbortError()
               if (error instanceof ProtocolConversionError) throw new ConversionUpstreamError(error.message)
               throw error
-            } finally { upstream.release() }
+            } finally { clearTimeout(aggregateTimer); upstream.release(); if (!response.complete) response.destroy() }
             usage = tokenUsageFromIR(aggregated.usage)
             let payload: string
             try { payload = JSON.stringify(encodeResponse(downstream, aggregated)) }
@@ -376,66 +532,103 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
             writeHead(reply, statusCode, convertedHeaders(response.headers, 'json'))
             reply.raw.end(payload)
             markKeySuccess(platform.id, key.id, usageTotal(aggregated.usage), key.key)
+            keyRecorded = true
             return
           }
           // Buffered JSON conversion for normal responses; HTTP errors were handled above.
           let responseBody: Buffer
           try { responseBody = await collectWithTimeout(response, CONVERSION_CAPTURE_LIMIT, remainingTime()) }
           finally { upstream.release() }
+          let decodedBytes: Buffer
+          try { decodedBytes = decodeModelResponse(responseBody, response.headers['content-encoding']) }
+          catch { throw new ConversionUpstreamError('上游压缩响应无法解压') }
+          const decodedText = decodedBytes.toString('utf8')
+          // Sniff SSE payloads served under non-standard Content-Type (e.g. text/plain or omitted), including id:/retry: and bare CR endings.
+          const sniffedSSE = /^(?:[\t ﻿]*(?::|(?:event|data|id|retry):)[^\r\n]*(?:\r\n|\n|\r))+/.test(decodedText) && /(?:^|\r|\n)data:/.test(decodedText)
           let decodedResponse: IRResponse
-          try {
-            decodedResponse = decodeResponse(upstreamProtocol, JSON.parse(decodeModelResponse(responseBody, response.headers['content-encoding']).toString('utf8')), resolvedModel)
-          } catch (error) {
-            if (error instanceof ProtocolConversionError) throw new ConversionUpstreamError(error.message)
-            throw new ConversionUpstreamError('上游返回了无法解析的 JSON 响应')
+          if (sniffedSSE) {
+            try {
+              decodedResponse = await aggregateStream(upstreamProtocol, (async function* () { yield decodedBytes })(), resolvedModel, messageRedactor(selection), toolNames)
+            } catch (error) {
+              if (error instanceof UpstreamResponseError) throw error
+              if (error instanceof ProtocolConversionError) throw new ConversionUpstreamError(error.message)
+              throw new ConversionUpstreamError('上游返回了无法解析的流式响应')
+            }
+          } else {
+            try {
+              const parsed = JSON.parse(decodedText)
+              usage = responseTokenUsage(parsed)
+              decodedResponse = decodeResponse(upstreamProtocol, parsed, resolvedModel, messageRedactor(selection), toolNames)
+            } catch (error) {
+              if (error instanceof UpstreamResponseError) throw error
+              if (error instanceof ProtocolConversionError) throw new ConversionUpstreamError(error.message)
+              throw new ConversionUpstreamError('上游返回了无法解析的 JSON 响应')
+            }
           }
           usage = tokenUsageFromIR(decodedResponse.usage)
           let payload: string | null = null
+          let syntheticFrames: string[] | null = null
           if (!wantsStream) {
             try { payload = JSON.stringify(encodeResponse(downstream, decodedResponse)) }
             catch (error) {
               if (error instanceof ProtocolConversionError) throw new ConversionUpstreamError(error.message)
               throw error
             }
+          } else {
+            try { syntheticFrames = buildSyntheticStreamFrames(downstream, decodedResponse, resolvedModel) }
+            catch (error) {
+              if (error instanceof ProtocolConversionError) throw new ConversionUpstreamError(error.message)
+              throw error
+            }
           }
-          if (wantsStream) {
+          if (wantsStream && syntheticFrames) {
             writeHead(reply, statusCode, convertedHeaders(response.headers, 'sse'))
-            await writeSyntheticStream(reply, downstream, decodedResponse, resolvedModel, controller.signal)
+            for (const frame of syntheticFrames) await writeFrame(reply, frame, controller.signal)
+            reply.raw.end()
           } else {
             writeHead(reply, statusCode, convertedHeaders(response.headers, 'json'))
             reply.raw.end(payload)
           }
           markKeySuccess(platform.id, key.id, usageTotal(decodedResponse.usage), key.key)
+          keyRecorded = true
           return
         }
 
         // Same protocol (or non-generation endpoint): raw passthrough.
-        const tracker = new UsageTracker(String(response.headers['content-type'] || ''), response.headers['content-encoding'])
+        const tracker = new UsageTracker(String(response.headers['content-type'] || ''), response.headers['content-encoding'], { generation: !!downstream, redactMessage: messageRedactor(selection) })
         stream ||= tracker.stream
         const errorChunks: Buffer[] = []
         let errorBytes = 0
-        response.on('data', (chunk: Buffer) => {
-          tracker.observe(chunk)
-          if (statusCode >= 400) {
-            errorBytes += chunk.length
-            if (errorBytes <= ERROR_CAPTURE_LIMIT) errorChunks.push(chunk)
-            else errorChunks.length = 0
+        const observer = new Transform({
+          transform(chunk: Buffer, _encoding, done) {
+            if (statusCode >= 400) {
+              errorBytes += chunk.length
+              if (errorBytes <= ERROR_CAPTURE_LIMIT) errorChunks.push(chunk)
+              else errorChunks.length = 0
+            }
+            // Await only the bounded usage side decoder; the native chunk is never
+            // decoded/re-encoded and writable backpressure propagates upstream.
+            Promise.resolve(tracker.observe(chunk)).then(() => done(null, chunk), (error) => done(error))
+          },
+          flush(done) {
+            tracker.finishAsync().then(() => done(), (error) => done(error))
           }
         })
         // Raw passthrough preserves binary bodies, SSE, content type, encoding, status and cookies.
         writeHead(reply, statusCode, responseHeaders(response.headers))
-        try { await pipeline(response, reply.raw) } finally { upstream.release(); usage = tracker.finish() }
-        if (tracker.error) {
-          statusCode = 502
-          reportedError = redactError(tracker.error)
+        try { await pipeline(response, observer, reply.raw) } finally { upstream.release(); usage = await tracker.finishAsync() }
+        if (downstream && tracker.errorDetail && statusCode >= 200 && statusCode < 400) {
+          statusCode = classifyUpstreamError(tracker.errorDetail).status
+          reportedError = redactError(tracker.errorDetail.message, selection)
           recordPartialUsage(platform.id, key.id, usage.prompt + usage.completion, key.key)
-          markKeyError(platform.id, key.id, reportedError, statusCode, undefined, false, key.key)
+          markKeyError(platform.id, key.id, reportedError, statusCode, retryAfterMilliseconds(response.headers['retry-after']), isQuotaError(tracker.errorDetail), key.key)
         } else if (statusCode >= 200 && statusCode < 400) {
           reportedError = null
           markKeySuccess(platform.id, key.id, usage.prompt + usage.completion, key.key)
         } else {
-          reportedError = `HTTP ${statusCode}`
-          markKeyError(platform.id, key.id, reportedError, statusCode, retryAfterMilliseconds(response.headers['retry-after']), hasQuotaError(Buffer.concat(errorChunks)), key.key)
+          const failure = capturedError(upstreamProtocol, statusCode, Buffer.concat(errorChunks), response.headers, selection)
+          reportedError = failure.summary
+          markKeyError(platform.id, key.id, redactError(reportedError, selection), statusCode, retryAfterMilliseconds(response.headers['retry-after']), failure.quota, key.key)
         }
         keyRecorded = true
         return
@@ -443,8 +636,22 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
         recordPartialUsage(platform.id, key.id, usage.prompt + usage.completion, key.key)
         if (error instanceof ClientAbortError || controller.signal.aborted) throw error
         if (error instanceof ConversionRequestError) throw error
+        if (error instanceof UpstreamResponseError) {
+          const detail = error.detail
+          statusCode = classifyUpstreamError(detail).status
+          reportedError = redactError(detail.message, selection)
+          markKeyError(platform.id, key.id, reportedError, statusCode, retryAfterMilliseconds(upstreamResponse?.headers['retry-after']), isQuotaError(detail), key.key)
+          keyRecorded = true
+          // Generation bytes have already been consumed. Do not replay an in-band
+          // failure, or treat it as success just because transport was HTTP 200.
+          if (!reply.raw.headersSent) {
+            writeHead(reply, statusCode, convertedHeaders(upstreamResponse?.headers || {}, 'json'))
+            reply.raw.end(JSON.stringify(encodeErrorBody(downstream || 'openai-chat', statusCode, detail)))
+          } else if (!reply.raw.writableFinished) reply.raw.end()
+          return
+        }
         statusCode = error instanceof UpstreamTimeoutError ? 504 : error instanceof ConversionUpstreamError ? 502 : 502
-        reportedError = redactError(error)
+        reportedError = redactError(error, selection)
         if (!keyRecorded) { markKeyError(platform.id, key.id, reportedError, statusCode, undefined, false, key.key); keyRecorded = true }
         if (reply.raw.headersSent || !canRetry(converting ? 'POST' : req.method, statusCode, req.headers, error)) throw error
         if (attempt + 1 >= MAX_ATTEMPTS || !selectUpstream(metadata.model, data.settings.routeMode, data.settings.defaultPlatformId, path.platformId, excluded, true)) throw error
@@ -452,22 +659,22 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
     }
     reportedError = '没有符合路由规则的可用上游平台或 Key'
     statusCode = 503
-    reply.code(statusCode).send({ error: { message: reportedError, type: 'server_error' } })
+    reply.code(statusCode).send(encodeErrorBody(downstream || path.namespaceProtocol || 'openai-chat', statusCode, { message: reportedError, type: 'server_error' }))
   } catch (error) {
     if (error instanceof ConversionRequestError) {
       statusCode = 400
-      reportedError = redactError(error)
+      reportedError = redactError(error, selection)
       if (!reply.raw.headersSent) reply.code(400).send(encodeErrorBody(downstream || 'openai-chat', 400, { message: reportedError, type: 'invalid_request_error' }))
       else if (!reply.raw.destroyed) reply.raw.destroy()
     } else if (error instanceof ConversionUpstreamError) {
       statusCode = 502
-      reportedError = redactError(error)
+      reportedError = redactError(error, selection)
       if (!reply.raw.headersSent) reply.code(502).send(encodeErrorBody(downstream || 'openai-chat', 502, { message: reportedError, type: 'upstream_error' }))
       else if (!reply.raw.destroyed) reply.raw.destroy()
     } else {
       const aborted = error instanceof ClientAbortError || controller.signal.aborted
       statusCode = aborted ? 499 : error instanceof UpstreamTimeoutError ? 504 : 502
-      reportedError = aborted ? '客户端断开连接或服务已停止' : redactError(error)
+      reportedError = aborted ? '客户端断开连接或服务已停止' : redactError(error, selection)
       if (!aborted && !reply.raw.headersSent && !reply.raw.destroyed) reply.code(statusCode).send(encodeErrorBody(downstream || 'openai-chat', statusCode, { message: reportedError, type: 'upstream_error' }))
       else if (!reply.raw.destroyed && !reply.raw.writableFinished) reply.raw.destroy()
     }
@@ -475,39 +682,53 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
     req.raw.removeListener('aborted', abort)
     reply.raw.removeListener('close', abort)
     activeRequests.delete(controller)
-    logRequest(req, selection, metadata.model, format, statusCode, start, stream, reportedError, usage)
+    logRequest(req, selection, metadata.model, format, statusCode, start, stream, reportedError, {
+      prompt: completedAttemptUsage.prompt + usage.prompt,
+      completion: completedAttemptUsage.completion + usage.completion
+    })
   }
 }
 
 function modelList(): string[] { return getAllAvailableModels() }
 
-function openAIModelList(models: string[]): Record<string, unknown> {
-  return { object: 'list', data: models.map((id) => ({ id, object: 'model', created: 0, owned_by: 'keyhide' })), has_more: false, first_id: models[0] || null, last_id: models[models.length - 1] || null }
+function contextMetadata(id: string, platformId?: string): Record<string, unknown> {
+  const maxInputTokens = configuredContextTokens(loadData(), id, platformId)
+  return maxInputTokens === undefined ? {} : { max_input_tokens: maxInputTokens }
 }
 
-function anthropicModelList(models: string[]): Record<string, unknown> {
+function openAIModelList(models: string[], platformId?: string): Record<string, unknown> {
+  return { object: 'list', data: models.map((id) => ({ id, object: 'model', created: 0, owned_by: 'keyhide', ...contextMetadata(id, platformId) })), has_more: false, first_id: models[0] || null, last_id: models[models.length - 1] || null }
+}
+
+function anthropicModelList(models: string[], platformId?: string): Record<string, unknown> {
   return {
-    data: models.map((id) => ({ id, type: 'model', display_name: id, created_at: new Date(0).toISOString() })),
+    data: models.map((id) => ({ id, type: 'model', display_name: id, created_at: new Date(0).toISOString(), ...contextMetadata(id, platformId) })),
     has_more: false, first_id: models[0] || null, last_id: models[models.length - 1] || null
   }
 }
 
-function geminiModelList(models: string[]): Record<string, unknown> {
-  return { models: models.map((id) => ({ name: `models/${id}`, displayName: id, description: '', version: '', supportedGenerationMethods: ['generateContent', 'streamGenerateContent'] })) }
+function geminiModelList(models: string[], platformId?: string): Record<string, unknown> {
+  return { models: models.map((id) => {
+    const limit = configuredContextTokens(loadData(), id, platformId)
+    return { name: `models/${id}`, displayName: id, description: '', version: '', supportedGenerationMethods: ['generateContent', 'streamGenerateContent'], ...(limit === undefined ? {} : { inputTokenLimit: limit }) }
+  }) }
 }
 
 function createServer(): FastifyInstance {
   const data = loadData()
+  const Fastify = require('fastify') as typeof import('fastify').default
+  const cors = data.proxy.cors ? require('@fastify/cors') as typeof import('@fastify/cors').default : undefined
   const app = Fastify({ logger: false, bodyLimit: 50 * 1024 * 1024, forceCloseConnections: true })
-  if (data.proxy.cors) app.register(cors, { origin: '*', methods: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'], allowedHeaders: '*' })
+  if (cors) app.register(cors, { origin: '*', methods: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'], allowedHeaders: '*' })
   // Raw parsing supports JSON, multipart uploads, audio and vendor-specific formats without rewriting.
   app.removeAllContentTypeParsers()
   app.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => done(null, body))
   app.addHook('onRequest', async (req, reply) => {
     if (req.url.split('?')[0] === '/health' || (req.method === 'OPTIONS' && data.proxy.cors)) return
     if (!validateApiKey(req)) {
-      reply.code(401).send({ error: { message: 'Invalid API key', type: 'authentication_error' } })
-      logRequest(req, null, '', 'openai-chat', 401, Date.now(), false, 'Invalid API key')
+      const format = clientProtocol(req)
+      reply.code(401).send(localErrorBody(format, 401, 'Invalid API key', 'authentication_error'))
+      logRequest(req, null, '', format, 401, Date.now(), false, 'Invalid API key')
     }
   })
   type ModelListKind = 'openai' | 'anthropic' | 'gemini' | 'auto'
@@ -515,7 +736,7 @@ function createServer(): FastifyInstance {
     const models = prefix ? getAllAvailableModels(prefix) : modelList()
     // 模型目录始终由 Keyhide 返回，忽略分页/查询参数，避免不同上游协议在模型列表路径上返回 404。
     const actual = kind === 'auto' ? (typeof req.headers['anthropic-version'] === 'string' ? 'anthropic' : 'openai') : kind
-    reply.send(actual === 'gemini' ? geminiModelList(models) : actual === 'anthropic' ? anthropicModelList(models) : openAIModelList(models))
+    reply.send(actual === 'gemini' ? geminiModelList(models, prefix) : actual === 'anthropic' ? anthropicModelList(models, prefix) : openAIModelList(models, prefix))
   }
   const platformListRoute = (kind: ModelListKind) => async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const platformId = (req.params as { platformId?: string }).platformId
@@ -550,11 +771,13 @@ function createServer(): FastifyInstance {
     app.all(`/:platformId/${prefix}/*`, handleProxy)
   }
   app.get('/health', async (_req, reply) => reply.send({ status: 'ok', service: 'keyhide', version: BACKEND_VERSION }))
-  app.setErrorHandler((error, _req, reply) => {
+  app.setErrorHandler((error, req, reply) => {
     const code = error && typeof error === 'object' && 'statusCode' in error ? error.statusCode : undefined
-    const status = typeof code === 'number' && code >= 400 && code < 600 ? code : 500
-    const message = status === 500 ? 'Proxy internal error' : error instanceof Error ? error.message : 'Invalid request'
-    reply.code(status).send({ error: { message, type: 'server_error' } })
+    const status = typeof code === 'number' && Number.isInteger(code) && code >= 400 && code < 600 ? code : 500
+    const message = status === 500 ? 'Proxy internal error' : redactError(error instanceof Error ? error : 'Invalid request')
+    const format = clientProtocol(req)
+    reply.code(status).send(localErrorBody(format, status, message, status < 500 ? 'invalid_request_error' : 'server_error'))
+    logRequest(req, null, '', format, status, Date.now(), false, message)
   })
   return app
 }
@@ -602,10 +825,11 @@ export async function stopProxy(): Promise<{ success: boolean; message: string }
 export function isProxyRunning(): boolean { return server !== null }
 
 function decodeModelResponse(buffer: Buffer, encoding?: string): Buffer {
-  const options = { maxOutputLength: 5 * 1024 * 1024 }
-  if (encoding === 'gzip') return gunzipSync(buffer, options)
-  if (encoding === 'deflate') return inflateSync(buffer, options)
-  if (encoding === 'br') return brotliDecompressSync(buffer, options)
+  const normalized = (encoding || '').trim().toLowerCase()
+  const options = { maxOutputLength: CONVERSION_CAPTURE_LIMIT }
+  if (normalized === 'gzip') return gunzipSync(buffer, options)
+  if (normalized === 'deflate') return inflateSync(buffer, options)
+  if (normalized === 'br') return brotliDecompressSync(buffer, options)
   return buffer
 }
 
@@ -643,7 +867,7 @@ export async function fetchUpstreamModels(platformId: string): Promise<string[]>
           finally { clearTimeout(timer); upstream.release() }
           const status = upstream.response.statusCode || 502
           if (status < 200 || status >= 300) {
-            markKeyError(platform.id, key.id, `HTTP ${status}`, status, retryAfterMilliseconds(upstream.response.headers['retry-after']), hasQuotaError(responseBody), key.key)
+            markKeyError(platform.id, key.id, `HTTP ${status}`, status, retryAfterMilliseconds(upstream.response.headers['retry-after']), hasQuotaError(responseBody, upstream.response.headers['content-encoding']), key.key)
             lastError = new Error(`上游返回 HTTP ${status}`)
             if (canRetry('GET', status, {})) continue
             throw lastError

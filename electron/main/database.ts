@@ -66,7 +66,7 @@ function defaultData(): AppData {
     },
     settings: {
       routeMode: 'auto', defaultPlatformId: null, enableModelAliases: false, keyErrorPolicy: 'cooldown', autoStartProxy: false,
-      minimizeToTray: false, theme: 'dark'
+      minimizeToTray: false, theme: 'system'
     },
     logs: []
   }
@@ -298,10 +298,14 @@ export function saveModelAliases(update: ModelAliasUpdate): UpstreamPlatform {
   if (update.expectedShowOriginal !== undefined && (current?.showOriginal ?? true) !== update.expectedShowOriginal) {
     throw new Error('该模型的显示原名设置已被其他操作修改，请刷新后重试')
   }
+  if (update.expectedMaxContextTokens !== undefined && (current?.maxContextTokens ?? null) !== update.expectedMaxContextTokens) {
+    throw new Error('该模型的上下文设置已被其他操作修改，请刷新后重试')
+  }
   const aliases = (Array.isArray(update.aliases) ? update.aliases : []).map((alias) => String(alias).trim()).filter(Boolean)
   const showOriginal = update.showOriginal !== false
-  const next = aliases.length || !showOriginal
-    ? { model: update.model, aliases, showOriginal }
+  const maxContextTokens = update.maxContextTokens === undefined ? current?.maxContextTokens : update.maxContextTokens ?? undefined
+  const next = aliases.length || !showOriginal || maxContextTokens !== undefined
+    ? { model: update.model, aliases, showOriginal, maxContextTokens }
     : null
   const modelAliases = next
     ? current ? platform.modelAliases.map((entry) => entry.model === update.model ? next : entry) : [...platform.modelAliases, next]

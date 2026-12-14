@@ -91,6 +91,14 @@ interface ModalProps {
   busy?: boolean
 }
 
+const modalStack: HTMLElement[] = []
+const modalPageLocks = new WeakMap<HTMLElement, { count: number; wasInert: boolean }>()
+
+function updateModalStack() {
+  const active = modalStack.at(-1)
+  for (const dialog of modalStack) dialog.inert = dialog !== active
+}
+
 export function Modal({ open, onClose, title, children, footer, width = '600px', busy = false }: ModalProps) {
   const titleId = useId()
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -102,16 +110,24 @@ export function Modal({ open, onClose, title, children, footer, width = '600px',
     if (!open) return
     const previous = document.activeElement as HTMLElement | null
     const dialog = dialogRef.current
+    if (!dialog) return
     const page = document.getElementById('app-shell')
-    const wasInert = page?.inert || false
-    if (page) page.inert = true
+    if (page) {
+      const lock = modalPageLocks.get(page) || { count: 0, wasInert: page.inert }
+      lock.count++
+      modalPageLocks.set(page, lock)
+      page.inert = true
+    }
+    modalStack.push(dialog)
+    updateModalStack()
     const focusable = () => Array.from(dialog?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex="0"]') || []).filter((element) => element.getClientRects().length > 0)
     const initial = dialog?.querySelector<HTMLElement>('[data-autofocus]') || focusable().find((element) => element.tagName === 'INPUT') || dialog
     initial?.focus()
     const handleKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || modalStack.at(-1) !== dialog) return
       if (event.key === 'Escape') {
         event.preventDefault()
-        event.stopPropagation()
+        event.stopImmediatePropagation()
         if (!busyRef.current) onCloseRef.current()
       }
       if (event.key === 'Tab') {
@@ -119,6 +135,7 @@ export function Modal({ open, onClose, title, children, footer, width = '600px',
         const first = elements[0]
         const last = elements[elements.length - 1]
         if (!first) { event.preventDefault(); dialog?.focus(); return }
+        if (!dialog.contains(document.activeElement)) { event.preventDefault(); (event.shiftKey ? last : first)?.focus(); return }
         if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) { event.preventDefault(); last?.focus() }
         else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog)) { event.preventDefault(); first.focus() }
       }
@@ -126,14 +143,25 @@ export function Modal({ open, onClose, title, children, footer, width = '600px',
     document.addEventListener('keydown', handleKey, true)
     return () => {
       document.removeEventListener('keydown', handleKey, true)
-      if (page) page.inert = wasInert
-      if (previous?.isConnected) previous.focus()
+      const index = modalStack.indexOf(dialog)
+      if (index >= 0) modalStack.splice(index, 1)
+      updateModalStack()
+      if (page) {
+        const lock = modalPageLocks.get(page)
+        if (lock && --lock.count === 0) { page.inert = lock.wasInert; modalPageLocks.delete(page) }
+      }
+      const active = modalStack.at(-1)
+      if (previous?.isConnected && !previous.closest('[inert]') && (!active || active.contains(previous))) previous.focus()
+      // A still-connected opener can become disabled/hidden while a nested dialog is open.
+      // focus() then silently fails, so always confirm focus returned to the active dialog.
+      if (active && !active.contains(document.activeElement)) active.focus()
     }
   }, [open])
   if (!open) return null
-  return createPortal(<div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose() }}>
+  return createPortal(<div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy && modalStack.at(-1) === dialogRef.current) onClose() }}>
     <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={busy || undefined} tabIndex={-1} className="modal-panel" style={{ maxWidth: width }}>
       <header className="flex items-center justify-between gap-4 border-b border-border px-6 py-4"><h2 id={titleId} className="text-base font-semibold">{title}</h2><Button variant="ghost" size="sm" aria-label="关闭对话框" disabled={busy} onClick={onClose}><X className="h-4 w-4" /></Button></header>
+      <div data-toast-slot className="modal-feedback" />
       <div className="modal-content">{children}</div>
       {footer && <footer className="flex flex-wrap justify-end gap-3 border-t border-border px-6 py-4">{footer}</footer>}
     </div>
@@ -154,25 +182,35 @@ export function StatCard({ label, value, icon, trend }: { label: string; value: 
   return <div className="stat-item"><div className="flex items-center gap-2 text-text-muted"><span aria-hidden="true">{icon}</span><span className="text-xs">{label}</span></div><p className="mt-2 text-2xl font-semibold tracking-tight">{value}</p>{trend && <p className="mt-1 text-xs text-text-muted">{trend}</p>}</div>
 }
 
-export function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
+export function CopyButton({ text, label = '复制', ariaLabel }: { text: string; label?: string; ariaLabel?: string }) {
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout>>()
-  useEffect(() => () => clearTimeout(timer.current), [])
+  const operation = useRef(0)
+  useEffect(() => {
+    ++operation.current
+    clearTimeout(timer.current)
+    setCopied(false)
+    setBusy(false)
+    return () => { ++operation.current; clearTimeout(timer.current) }
+  }, [text, label, ariaLabel])
   const copy = async () => {
+    const current = ++operation.current
     setBusy(true)
     try {
       await window.extraApi.clipboardWrite(text)
+      if (current !== operation.current) return
       setCopied(true)
       clearTimeout(timer.current)
       timer.current = setTimeout(() => setCopied(false), 1800)
     } catch (error) {
       useAppStore.getState().showToast({ type: 'error', message: `复制失败：${errorMessage(error)}` })
-    } finally { setBusy(false) }
+    } finally { if (current === operation.current) setBusy(false) }
   }
-  return <Button variant="ghost" size="sm" onClick={copy} disabled={busy || !text} aria-label={copied ? '已复制' : label || '复制'} title={copied ? '已复制' : label || '复制'}>
-    {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}{label && (copied ? '已复制' : label)}
-  </Button>
+  const accessibleLabel = ariaLabel || label || '复制'
+  return <><Button variant="ghost" size="sm" onClick={copy} disabled={busy || !text} aria-label={accessibleLabel} title={copied ? `已复制：${accessibleLabel}` : accessibleLabel}>
+    {copied ? <Check className="h-3.5 w-3.5 text-success" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}{label && (copied ? '已复制' : label)}
+  </Button><span className="sr-only" role="status" aria-live="polite">{copied ? `${accessibleLabel}，已复制` : ''}</span></>
 }
 
 export function PageHeader({ title, description, action }: { title: string; description: string; action?: ReactNode }) {

@@ -1,4 +1,207 @@
+import { createHash, randomBytes } from 'crypto'
 import type { ApiProtocol } from '../../shared/types'
+import type { UpstreamErrorDetail } from '../upstream/errors'
+
+export const GEMINI_THOUGHT_SIGNATURE_SKIP = 'skip_thought_signature_validator'
+const THOUGHT_SIGNATURE_LIMIT = 2048
+const MAX_THOUGHT_SIGNATURE_CHARS = 64 * 1024
+const thoughtSignaturesById = new Map<string, string>()
+const thoughtSignaturesByCall = new Map<string, string>()
+
+function touchMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > limit) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`
+}
+
+function callSignatureKey(name: string, args: string): string {
+  let payload: string
+  try { payload = `${name}\0${canonicalJson(JSON.parse(args || '{}'))}` }
+  catch { payload = `${name}\0${args || '{}'}` }
+  // Hash to a fixed 64-byte digest so large tool arguments can never pin megabytes in the global LRU cache.
+  return createHash('sha256').update(payload).digest('hex')
+}
+
+export function recordThoughtSignature(id: string, name: string, args: string, signature: string): void {
+  if (!signature || signature.length > MAX_THOUGHT_SIGNATURE_CHARS) return
+  if (id) touchMap(thoughtSignaturesById, id, signature, THOUGHT_SIGNATURE_LIMIT)
+  if (name) touchMap(thoughtSignaturesByCall, callSignatureKey(name, args), signature, THOUGHT_SIGNATURE_LIMIT)
+}
+
+export function aliasThoughtSignature(fromId: string, toId: string, altName?: string, args?: string): void {
+  if (!fromId) return
+  const signature = thoughtSignaturesById.get(fromId)
+  if (!signature) return
+  if (toId && toId !== fromId) touchMap(thoughtSignaturesById, toId, signature, THOUGHT_SIGNATURE_LIMIT)
+  if (altName) touchMap(thoughtSignaturesByCall, callSignatureKey(altName, args || '{}'), signature, THOUGHT_SIGNATURE_LIMIT)
+}
+
+export function lookupThoughtSignature(id: string, name: string, args: string): string | undefined {
+  if (id && thoughtSignaturesById.has(id)) {
+    const value = thoughtSignaturesById.get(id)!
+    touchMap(thoughtSignaturesById, id, value, THOUGHT_SIGNATURE_LIMIT)
+    return value
+  }
+  if (name) {
+    const key = callSignatureKey(name, args)
+    if (thoughtSignaturesByCall.has(key)) {
+      const value = thoughtSignaturesByCall.get(key)!
+      touchMap(thoughtSignaturesByCall, key, value, THOUGHT_SIGNATURE_LIMIT)
+      return value
+    }
+  }
+  return undefined
+}
+
+export function clearThoughtSignatures(): void {
+  thoughtSignaturesById.clear()
+  thoughtSignaturesByCall.clear()
+}
+
+/** Generate a 37-char ASCII tool call ID that fits OpenAI Chat (<=40), Anthropic (<=64) and Responses (<=64). */
+export function generatedToolCallId(used: Set<string>): string {
+  let id: string
+  do { id = `keyhide_call_${randomBytes(12).toString('hex')}` } while (used.has(id))
+  return id
+}
+
+function shortDigest(input: string, length = 10): string {
+  return createHash('sha256').update(input).digest('hex').slice(0, length)
+}
+
+export function toolCallIdMaxLength(protocol: ApiProtocol): number {
+  return protocol === 'openai-chat' ? 40 : 64
+}
+
+export function isValidToolCallId(id: string, protocol: ApiProtocol): boolean {
+  if (!id || id.length > toolCallIdMaxLength(protocol)) return false
+  if (protocol === 'anthropic') return /^[a-zA-Z0-9_-]+$/.test(id)
+  if (protocol === 'openai-responses') return !/\s/.test(id)
+  return true
+}
+
+export function createToolCallIdNormalizer(protocol: ApiProtocol): (id: string) => string {
+  const max = toolCallIdMaxLength(protocol)
+  const forward = new Map<string, string>()
+  const used = new Set<string>()
+  return (raw: string): string => {
+    const existing = forward.get(raw)
+    if (existing !== undefined) return existing
+    let candidate = raw
+    if (!isValidToolCallId(candidate, protocol) || used.has(candidate)) {
+      const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '')
+      const digest = shortDigest(raw, 10)
+      const suffix = `_${digest}`
+      const prefixBase = cleaned || 'call'
+      const prefix = prefixBase.slice(0, Math.max(1, max - suffix.length))
+      candidate = `${prefix}${suffix}`
+      let salt = 0
+      while (used.has(candidate)) {
+        const extra = `_${shortDigest(`${raw}#${++salt}`, 10)}`
+        candidate = `${prefixBase.slice(0, Math.max(1, max - extra.length))}${extra}`
+      }
+    }
+    forward.set(raw, candidate)
+    used.add(candidate)
+    return candidate
+  }
+}
+
+export function sanitizeResponseItemId(prefix: 'msg' | 'fc', rawId: string, suffix: string | number): string {
+  const cleaned = rawId.replace(/[^a-zA-Z0-9_-]/g, '_')
+  const stripped = cleaned.startsWith(`${prefix}_`) ? cleaned.slice(prefix.length + 1) : cleaned
+  const base = `${prefix}_${stripped || 'item'}_${suffix}`
+  if (base.length <= 64) return base
+  const digest = shortDigest(`${prefix}:${rawId}:${suffix}`, 12)
+  const tail = `_${suffix}_${digest}`
+  const head = `${prefix}_${(stripped || 'item').slice(0, Math.max(1, 64 - prefix.length - 1 - tail.length))}`
+  return `${head}${tail}`.slice(0, 64)
+}
+
+export interface ToolNameMapper {
+  readonly active: boolean
+  toWire(name: string): string
+  fromWire(name: string): string
+}
+
+function isValidToolName(name: string, protocol: ApiProtocol): boolean {
+  if (!name) return false
+  if (protocol === 'anthropic') return /^[a-zA-Z0-9_-]{1,128}$/.test(name)
+  if (protocol === 'gemini') return /^[a-zA-Z_][a-zA-Z0-9_.:-]{0,63}$/.test(name)
+  return /^[a-zA-Z0-9_-]{1,64}$/.test(name)
+}
+
+export function createToolNameMapper(protocol: ApiProtocol, names: Iterable<string>): ToolNameMapper {
+  const max = protocol === 'anthropic' ? 128 : 64
+  const forward = new Map<string, string>()
+  const reverse = new Map<string, string>()
+  const used = new Set<string>()
+  let active = false
+  const register = (original: string): string => {
+    const mapped = forward.get(original)
+    if (mapped !== undefined) return mapped
+    if (isValidToolName(original, protocol) && !used.has(original)) {
+      forward.set(original, original)
+      reverse.set(original, original)
+      used.add(original)
+      return original
+    }
+    active = true
+    let cleaned = protocol === 'gemini'
+      ? original.replace(/[^a-zA-Z0-9_.:-]/g, '_')
+      : original.replace(/[^a-zA-Z0-9_-]/g, '_')
+    if (protocol === 'gemini' && !/^[a-zA-Z_]/.test(cleaned)) cleaned = `t_${cleaned}`
+    if (!cleaned) cleaned = 'tool'
+    const makeCandidate = (salt: number): string => {
+      const digest = shortDigest(salt ? `${original}#${salt}` : original, 10)
+      const suffix = `_${digest}`
+      return `${cleaned.slice(0, Math.max(1, max - suffix.length))}${suffix}`
+    }
+    let salt = 0
+    let candidate = makeCandidate(0)
+    while (used.has(candidate)) candidate = makeCandidate(++salt)
+    forward.set(original, candidate)
+    reverse.set(candidate, original)
+    used.add(candidate)
+    return candidate
+  }
+  for (const name of names) if (name) register(name)
+  return {
+    get active() { return active },
+    toWire(name: string): string { return name ? register(name) : name },
+    fromWire(name: string): string { return reverse.get(name) ?? name }
+  }
+}
+
+export function deepEqualJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true
+  if (typeof left !== typeof right || left === null || right === null) return false
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+    return left.every((item, index) => deepEqualJson(item, right[index]))
+  }
+  if (typeof left === 'object') {
+    const a = left as Record<string, unknown>, b = right as Record<string, unknown>
+    const keysA = Object.keys(a).filter((key) => a[key] !== undefined)
+    const keysB = Object.keys(b).filter((key) => b[key] !== undefined)
+    if (keysA.length !== keysB.length) return false
+    return keysA.every((key) => Object.hasOwn(b, key) && deepEqualJson(a[key], b[key]))
+  }
+  return false
+}
 
 /** 跨协议无法等价表达时抛出，调用方返回字段级 400 或网关错误。 */
 export class ProtocolConversionError extends Error {
@@ -13,17 +216,33 @@ export class ProtocolConversionError extends Error {
 export type StopReason = 'stop' | 'length' | 'tool_calls' | 'stop_sequence' | 'content_filter' | 'error'
 
 export interface IRTextPart { type: 'text'; text: string }
-export interface IRImagePart { type: 'image'; mediaType: string; data: string }
+export interface IRImagePart { type: 'image'; mediaType: string; data: string; detail?: 'low' | 'high' }
 export interface IRToolCallPart { type: 'tool_call'; id: string; name: string; arguments: string }
-export interface IRToolResultPart { type: 'tool_result'; toolCallId: string; name?: string; content: IRContent[] }
+export interface IRToolResultPart { type: 'tool_result'; toolCallId: string; name?: string; content: IRContent[]; isError?: boolean }
 export type IRContent = IRTextPart | IRImagePart
 export type IRPart = IRContent | IRToolCallPart | IRToolResultPart
 
 export type IRRole = 'user' | 'assistant'
 export interface IRMessage { role: IRRole; parts: IRPart[] }
 
-export interface IRTool { name: string; description: string; parameters: Record<string, unknown> }
+export interface IRTool { name: string; description: string; parameters: Record<string, unknown>; strict?: boolean }
 export type IRToolChoice = 'auto' | 'none' | 'required' | { name: string }
+
+export interface IRResponseFormat {
+  type: 'text' | 'json_object' | 'json_schema'
+  name?: string
+  description?: string
+  schema?: Record<string, unknown>
+  strict?: boolean
+}
+
+export interface IRReasoning {
+  mode: 'adaptive' | 'enabled' | 'disabled'
+  effort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  budgetTokens?: number
+  display?: 'omitted' | 'summarized'
+  field: string
+}
 
 export interface IRRequest {
   model: string
@@ -31,11 +250,17 @@ export interface IRRequest {
   messages: IRMessage[]
   tools: IRTool[]
   toolChoice?: IRToolChoice
+  parallelToolCalls?: boolean
+  responseFormat?: IRResponseFormat
+  verbosity?: 'low' | 'medium' | 'high'
+  reasoning?: IRReasoning
   maxTokens?: number
   temperature?: number
   topP?: number
   topK?: number
   stop?: string[]
+  /** Original field names used for precise capability-boundary errors. */
+  controlFields?: { topK?: string; stop?: string }
   stream: boolean
 }
 
@@ -50,7 +275,7 @@ export interface IRResponse {
   usage: IRUsage
 }
 
-export interface IRError { message: string; code?: string; type?: string }
+export interface IRError extends UpstreamErrorDetail {}
 
 export type IRStreamEvent =
   | { type: 'start'; id: string; model: string; usage?: Partial<IRUsage> }
@@ -61,7 +286,7 @@ export type IRStreamEvent =
   | { type: 'tool_args_delta'; index: number; delta: string }
   | { type: 'tool_end'; index: number }
   | { type: 'finish'; stopReason: StopReason; usage: IRUsage }
-  | { type: 'error'; message: string; code?: string }
+  | ({ type: 'error' } & Omit<IRError, 'type'> & { errorType?: string })
 
 export const PROTOCOL_FIELDS = ['anthropic', 'openai-chat', 'openai-responses', 'gemini'] as const
 
@@ -110,13 +335,23 @@ export function parseDataUrl(url: string, field: string): { mediaType: string; d
 }
 
 export function parseJsonObject(value: string, field: string): Record<string, unknown> {
-  if (!value || !value.trim()) return {}
   const parsed = parseJsonValue(value, field)
   return asRecord(parsed, field)
 }
 
 export function parseJsonValue(value: string, field: string): unknown {
   try { return JSON.parse(value) } catch { throw new ProtocolConversionError(field, '工具参数不是有效 JSON') }
+}
+
+/** Normalize absent or empty-string tool arguments to '{}'; malformed or non-object JSON still throws. */
+export function normalizeToolArguments(value: unknown, field: string): string {
+  if (value === undefined || value === null) return '{}'
+  if (typeof value === 'string') {
+    if (!value.trim()) return '{}'
+    parseJsonObject(value, field)
+    return value
+  }
+  return JSON.stringify(asRecord(value, field))
 }
 
 export function usageTotal(usage: IRUsage | Partial<IRUsage> | undefined): number {
@@ -132,6 +367,7 @@ export function normalizeStopReason(value: string | undefined | null): StopReaso
     case 'max_tokens':
     case 'MAX_TOKENS':
     case 'max_output_tokens':
+    case 'model_context_window_exceeded':
       return 'length'
     case 'tool_calls':
     case 'tool_use':
@@ -146,9 +382,17 @@ export function normalizeStopReason(value: string | undefined | null): StopReaso
     case 'refusal':
     case 'PROHIBITED_CONTENT':
     case 'BLOCKLIST':
+    case 'SPII':
+    case 'IMAGE_SAFETY':
+    case 'IMAGE_PROHIBITED_CONTENT':
+    case 'IMAGE_RECITATION':
+    case 'MODEL_ARMOR':
       return 'content_filter'
     case 'error':
     case 'FAILED':
+    case 'MALFORMED_FUNCTION_CALL':
+    case 'UNEXPECTED_TOOL_CALL':
+    case 'OTHER':
       return 'error'
     default:
       return 'stop'

@@ -1,11 +1,28 @@
 import { StringDecoder } from 'string_decoder'
-import { gunzipSync, inflateSync, brotliDecompressSync } from 'zlib'
+import { gunzipSync, inflateSync, brotliDecompressSync, createGunzip, createInflate, createBrotliDecompress } from 'zlib'
+import type { Transform } from 'stream'
 import { geminiModelAction } from '../../shared/protocols'
+import { upstreamErrorDetail, type UpstreamErrorDetail, type ErrorDetailOptions } from './errors'
 
 export interface TokenUsage { prompt: number; completion: number }
 const CAPTURE_LIMIT = 512 * 1024
 const BODY_CAPTURE_LIMIT = 5 * 1024 * 1024
 function count(value: unknown): number { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(value)) : 0 }
+
+/** Usage is independent of response validity: failed generation can still consume quota. */
+export function responseTokenUsage(body: any): TokenUsage {
+  const gemini = body?.usageMetadata
+  if (gemini && typeof gemini === 'object') return {
+    prompt: count(gemini.promptTokenCount),
+    completion: Math.min(Number.MAX_SAFE_INTEGER, count(gemini.candidatesTokenCount) + count(gemini.thoughtsTokenCount))
+  }
+  const usage = body?.usage || body?.message?.usage || body?.response?.usage || body?.delta?.usage
+  if (!usage || typeof usage !== 'object') return { prompt: 0, completion: 0 }
+  return {
+    prompt: Math.min(Number.MAX_SAFE_INTEGER, count(usage.prompt_tokens ?? usage.input_tokens) + (usage.prompt_tokens === undefined ? count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens) : 0)),
+    completion: count(usage.completion_tokens ?? usage.output_tokens)
+  }
+}
 
 /** Observe usage without buffering an unbounded binary response or SSE transcript. */
 export class UsageTracker {
@@ -16,70 +33,138 @@ export class UsageTracker {
   private eventData: string[] = []
   private eventBytes = 0
   private skipLine = false
+  private afterCR = false
   readonly tokens: TokenUsage = { prompt: 0, completion: 0 }
   readonly stream: boolean
   private readonly json: boolean
   private readonly encoding: string
-  private readonly contentType: string
-  error: string | null = null
+  private readonly compressionDecoder: Transform | null
+  private compressionFailed = false
+  private decodingEnded = false
+  private finished = false
+  private completion?: Promise<TokenUsage>
+  errorDetail: UpstreamErrorDetail | null = null
+  get error(): string | null { return this.errorDetail?.message ?? null }
+  private eventName = ''
 
-  constructor(contentType: string, contentEncoding?: string) {
-    this.contentType = contentType
-    this.encoding = (contentEncoding || '').trim().toLowerCase()
+  constructor(contentType: string, contentEncoding?: string, private readonly errorOptions: ErrorDetailOptions = {}) {
+    const encoding = (contentEncoding || '').trim().toLowerCase()
+    this.encoding = encoding === 'identity' ? '' : encoding
     this.stream = /text\/event-stream/i.test(contentType)
     this.json = /(?:application\/(?:[\w.+-]*\+)?json)/i.test(contentType)
+    // A streaming decoder bounds retained output to its chunks and our SSE event
+    // limit, not the lifetime transcript. Await observe() for compressed streams.
+    this.compressionDecoder = this.stream
+      ? this.encoding === 'gzip' ? createGunzip()
+        : this.encoding === 'deflate' ? createInflate()
+        : this.encoding === 'br' ? createBrotliDecompress() : null
+      : null
+    this.compressionDecoder?.on('data', (chunk: Buffer) => this.readLines(this.decoder.write(chunk)))
+    this.compressionDecoder?.on('error', () => { this.compressionFailed = true })
   }
 
-  observe(chunk: Buffer): void {
+  observe(chunk: Buffer): void | Promise<void> {
+    if (this.finished || this.decodingEnded) return
+    if (this.compressionDecoder) {
+      const decoder = this.compressionDecoder
+      if (this.compressionFailed || decoder.destroyed) return
+      // Serialize observation with native forwarding, preventing a slow decoder
+      // from accumulating an unbounded side queue. Decode errors are optional.
+      return new Promise((resolve) => {
+        const done = (): void => {
+          decoder.removeListener('error', done)
+          decoder.removeListener('close', done)
+          resolve()
+        }
+        // Some zlib failures destroy the transform without invoking its pending
+        // write callback. Neither corruption nor cancellation may stall native I/O.
+        decoder.once('error', done)
+        decoder.once('close', done)
+        decoder.write(chunk, done)
+      })
+    }
     if (this.stream && !this.encoding) { this.readLines(this.decoder.write(chunk)); return }
-    if (!this.json && !this.stream) return
+    if (!this.json || this.stream) return
     this.bytes += chunk.length
     if (this.bytes <= BODY_CAPTURE_LIMIT) this.chunks.push(chunk)
     else this.chunks = []
   }
 
-  finish(): TokenUsage {
-    if (this.encoding) {
-      if (this.bytes <= BODY_CAPTURE_LIMIT) {
-        try {
-          const buffer = Buffer.concat(this.chunks)
-          const options = { maxOutputLength: BODY_CAPTURE_LIMIT }
-          const decoded = this.encoding === 'gzip' ? gunzipSync(buffer, options) : this.encoding === 'deflate' ? inflateSync(buffer, options) : this.encoding === 'br' ? brotliDecompressSync(buffer, options) : this.encoding === 'identity' ? buffer : null
-          if (decoded) {
-            const tracker = new UsageTracker(this.contentType)
-            tracker.observe(decoded)
-            Object.assign(this.tokens, tracker.finish())
-            this.error = tracker.error
+  /** Drain available decompressed bytes, including complete frames before a bad trailer. */
+  finishAsync(): Promise<TokenUsage> {
+    if (!this.completion) this.completion = (async () => {
+      const decoder = this.compressionDecoder
+      if (decoder && !decoder.destroyed && !decoder.readableEnded) {
+        await new Promise<void>((resolve) => {
+          const done = (): void => {
+            decoder.removeListener('end', done)
+            decoder.removeListener('error', done)
+            decoder.removeListener('close', done)
+            resolve()
           }
-        } catch { /* Malformed or oversized compression must not interrupt passthrough. */ }
+          decoder.once('end', done)
+          decoder.once('error', done)
+          decoder.once('close', done)
+          decoder.end()
+        })
       }
-    } else if (this.stream) {
+      this.decodingEnded = true
+      return this.finish()
+    })()
+    return this.completion
+  }
+
+  finish(): TokenUsage {
+    // Synchronous callers are used for uncompressed sources. Compressed SSE
+    // callers await finishAsync(); early finish() still exposes observed totals.
+    if (this.finished || (this.compressionDecoder && !this.decodingEnded)) return this.tokens
+    this.finished = true
+    if (this.stream) {
       this.readLines(this.decoder.end())
       if (this.pendingLine) this.processLine(this.pendingLine.replace(/\r$/, ''))
       this.processEvent()
+    } else if (this.encoding) {
+      if (this.bytes <= BODY_CAPTURE_LIMIT && this.json) {
+        try {
+          const buffer = Buffer.concat(this.chunks)
+          const options = { maxOutputLength: BODY_CAPTURE_LIMIT }
+          const decoded = this.encoding === 'gzip' ? gunzipSync(buffer, options) : this.encoding === 'deflate' ? inflateSync(buffer, options) : this.encoding === 'br' ? brotliDecompressSync(buffer, options) : null
+          if (decoded) this.parse(decoded.toString('utf8'))
+        } catch { /* Malformed or oversized compression must not interrupt passthrough. */ }
+      }
     } else if (this.json && this.bytes <= BODY_CAPTURE_LIMIT) {
       this.parse(Buffer.concat(this.chunks).toString('utf8'))
     }
+    this.chunks = []
     return this.tokens
   }
 
   private readLines(text: string): void {
-    for (const segment of text.split('\n').entries()) {
-      const [index, part] = segment
-      if (index > 0) {
-        if (!this.skipLine) this.processLine(this.pendingLine.replace(/\r$/, ''))
-        this.pendingLine = ''
-        this.skipLine = false
-      }
-      if (!this.skipLine) {
-        if (this.pendingLine.length + part.length > CAPTURE_LIMIT) { this.pendingLine = ''; this.skipLine = true; this.eventData = []; this.eventBytes = 0 }
-        else this.pendingLine += part
-      }
+    const append = (part: string): void => {
+      if (this.skipLine) return
+      if (this.pendingLine.length + part.length > CAPTURE_LIMIT) {
+        this.pendingLine = ''; this.skipLine = true; this.eventData = []; this.eventBytes = 0
+      } else this.pendingLine += part
     }
+    let from = 0
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index]
+      if (this.afterCR) {
+        this.afterCR = false
+        if (char === '\n') { from = index + 1; continue }
+      }
+      if (char !== '\r' && char !== '\n') continue
+      append(text.slice(from, index))
+      if (!this.skipLine) this.processLine(this.pendingLine)
+      this.pendingLine = ''; this.skipLine = false
+      this.afterCR = char === '\r'; from = index + 1
+    }
+    append(text.slice(from))
   }
 
   private processLine(line: string): void {
     if (!line) { this.processEvent(); return }
+    if (line.startsWith('event:')) { this.eventName = line.slice(6).trim().slice(0, 128); return }
     if (!line.startsWith('data:')) return
     const data = line.slice(5).replace(/^ /, '')
     this.eventBytes += data.length
@@ -88,26 +173,19 @@ export class UsageTracker {
   }
 
   private processEvent(): void {
-    if (this.eventBytes <= CAPTURE_LIMIT) this.parse(this.eventData.join('\n'))
-    this.eventData = []; this.eventBytes = 0
+    if (this.eventBytes <= CAPTURE_LIMIT) this.parse(this.eventData.join('\n'), this.eventName)
+    this.eventData = []; this.eventBytes = 0; this.eventName = ''
   }
 
-  private parse(text: string): void {
+  private parse(text: string, event = ''): void {
     if (!text || text === '[DONE]') return
     try {
       const body = JSON.parse(text)
-      if (this.stream && body?.error) this.error = String(body.error.message || body.error.type || '上游流返回错误').slice(0, 4096)
-      const gemini = body?.usageMetadata
-      if (gemini && typeof gemini === 'object') {
-        this.tokens.prompt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(this.tokens.prompt, count(gemini.promptTokenCount)))
-        this.tokens.completion = Math.max(this.tokens.completion, count(gemini.candidatesTokenCount) + count(gemini.thoughtsTokenCount))
-        return
-      }
-      const usage = body.usage || body.message?.usage || body.response?.usage || body.delta?.usage
-      if (!usage || typeof usage !== 'object') return
-      const prompt = count(usage.prompt_tokens ?? usage.input_tokens) + (usage.prompt_tokens === undefined ? count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens) : 0)
-      this.tokens.prompt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(this.tokens.prompt, prompt))
-      this.tokens.completion = Math.max(this.tokens.completion, count(usage.completion_tokens ?? usage.output_tokens))
+      const failure = upstreamErrorDetail(body, event, false, this.errorOptions)
+      if (failure) this.errorDetail = failure
+      const usage = responseTokenUsage(body)
+      this.tokens.prompt = Math.max(this.tokens.prompt, usage.prompt)
+      this.tokens.completion = Math.max(this.tokens.completion, usage.completion)
     } catch { /* Usage is optional; malformed events must never interfere with forwarding. */ }
   }
 }

@@ -1,10 +1,53 @@
-import { BrowserWindow, shell, app, screen } from 'electron'
+import { BrowserWindow, shell, app, screen, nativeTheme } from 'electron'
+import { isThemePreference, resolveTheme } from '../shared/types'
+import type { ThemePreference, ThemeSnapshot } from '../shared/types'
 import { join } from 'node:path'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { loadData } from './database'
 
 let mainWindow: BrowserWindow | null = null
 let quitting = false
+let preference: ThemePreference = 'system'
+let appearanceListenerAttached = false
+let lastSnapshot: ThemeSnapshot | null = null
+
+// Kept in sync with the canvas / surface / muted channels in src/styles/theme.css.
+const appearanceColors = {
+  light: { background: '#f3f5f8', color: '#ffffff', symbolColor: '#637084' },
+  dark: { background: '#101724', color: '#182233', symbolColor: '#9cabbe' }
+} as const
+
+export function getThemeSnapshot(): ThemeSnapshot {
+  return { preference, resolved: resolveTheme(preference, nativeTheme.shouldUseDarkColors) }
+}
+
+function updateResolvedAppearance(): void {
+  const snapshot = getThemeSnapshot()
+  const colors = appearanceColors[snapshot.resolved]
+  const win = mainWindow
+  if (win && !win.isDestroyed()) {
+    win.setBackgroundColor(colors.background)
+    if (process.platform !== 'darwin') win.setTitleBarOverlay({ color: colors.color, symbolColor: colors.symbolColor, height: 40 })
+    if (!lastSnapshot || snapshot.preference !== lastSnapshot.preference || snapshot.resolved !== lastSnapshot.resolved) {
+      win.webContents.send('theme-changed', snapshot)
+    }
+  }
+  lastSnapshot = snapshot
+}
+
+/** Call only after a successful configuration transaction, or before creating a window. */
+export function synchronizeAppearance(): void {
+  const saved = loadData().settings.theme ?? 'system'
+  if (!isThemePreference(saved)) throw new Error('外观偏好无效')
+  preference = saved
+  if (!appearanceListenerAttached) {
+    // System updates resolve the confirmed preference, without any database write/read.
+    nativeTheme.on('updated', updateResolvedAppearance)
+    appearanceListenerAttached = true
+  }
+  nativeTheme.themeSource = preference
+  updateResolvedAppearance()
+}
 
 export function setQuitting(value: boolean): void { quitting = value }
 
@@ -19,11 +62,13 @@ function windowBounds(): { width: number; height: number; x?: number; y?: number
 }
 
 export function createWindow(): BrowserWindow {
+  synchronizeAppearance()
+  const colors = appearanceColors[getThemeSnapshot().resolved]
   const win = new BrowserWindow({
     ...windowBounds(), minWidth: 760, minHeight: 600, show: false,
     title: 'Keyhide', icon: join(__dirname, '../../resources/icon.png'),
-    titleBarStyle: 'hidden', titleBarOverlay: { color: '#101b2c', symbolColor: '#b8c7dd', height: 40 },
-    backgroundColor: '#101b2c',
+    titleBarStyle: 'hidden', titleBarOverlay: { color: colors.color, symbolColor: colors.symbolColor, height: 40 },
+    backgroundColor: colors.background,
     webPreferences: { preload: join(__dirname, '../preload/index.js'), nodeIntegration: false, contextIsolation: true, sandbox: true }
   })
   mainWindow = win

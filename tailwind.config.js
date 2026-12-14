@@ -4,11 +4,12 @@ module.exports = {
   theme: {
     extend: {
       colors: {
-        bg: { primary: '#101b2c', secondary: '#16243a', tertiary: '#1c2d46', hover: '#243854' },
-        border: { DEFAULT: '#30425f', hover: '#4a6385' },
-        accent: { DEFAULT: '#79b8ff', hover: '#a5d0ff' },
-        success: '#70d1b4', warning: '#f2c47e', danger: '#ff9ca8',
-        text: { primary: '#eaf1fb', secondary: '#b8c7dd', muted: '#a4b5ce' }
+        // RGB channels retain Tailwind's /opacity modifiers in both color modes.
+        bg: { primary: 'rgb(var(--canvas-rgb) / <alpha-value>)', secondary: 'rgb(var(--surface-rgb) / <alpha-value>)', tertiary: 'rgb(var(--control-rgb) / <alpha-value>)', hover: 'rgb(var(--hover-rgb) / <alpha-value>)' },
+        border: { DEFAULT: 'rgb(var(--line-rgb) / <alpha-value>)', hover: 'rgb(var(--line-hover-rgb) / <alpha-value>)' },
+        accent: { DEFAULT: 'rgb(var(--action-rgb) / <alpha-value>)', hover: 'rgb(var(--action-hover-rgb) / <alpha-value>)' },
+        success: 'rgb(var(--success-rgb) / <alpha-value>)', warning: 'rgb(var(--warning-rgb) / <alpha-value>)', danger: 'rgb(var(--danger-rgb) / <alpha-value>)',
+        text: { primary: 'rgb(var(--ink-rgb) / <alpha-value>)', secondary: 'rgb(var(--secondary-rgb) / <alpha-value>)', muted: 'rgb(var(--muted-rgb) / <alpha-value>)' }
       },
       fontFamily: {
         sans: ['Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'system-ui', 'sans-serif'],

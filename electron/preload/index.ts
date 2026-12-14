@@ -1,7 +1,39 @@
+/// <reference lib="dom" />
 import { contextBridge, ipcRenderer } from 'electron'
-import type { IpcApi, RequestLog, ToastMessage } from '../shared/types'
+import { parseThemeSnapshot, resolveTheme } from '../shared/types'
+import type { IpcApi, RequestLog, ToastMessage, ThemeSnapshot } from '../shared/types'
+
+// Fetch at preload execution, not from BrowserWindow launch arguments or localStorage:
+// both would be stale after a confirmed save followed by reload.
+let theme: ThemeSnapshot = parseThemeSnapshot(ipcRenderer.sendSync('get-theme-snapshot')) || {
+  preference: 'system', resolved: resolveTheme('system', matchMedia('(prefers-color-scheme: dark)').matches)
+}
+const themeListeners = new Set<(snapshot: ThemeSnapshot) => void>()
+function applyTheme(): boolean {
+  if (!document.documentElement) return false
+  document.documentElement.dataset.theme = theme.resolved
+  return true
+}
+// Preloads can run before the parser has created <html>. A mutation observer applies
+// the snapshot as soon as it exists, before stylesheet parsing / the first paint.
+if (!applyTheme()) {
+  const observer = new MutationObserver(() => { if (applyTheme()) observer.disconnect() })
+  observer.observe(document, { childList: true, subtree: true })
+}
+ipcRenderer.on('theme-changed', (_event, value: unknown) => {
+  const snapshot = parseThemeSnapshot(value)
+  if (!snapshot) return
+  theme = snapshot
+  applyTheme()
+  for (const callback of themeListeners) callback({ ...theme })
+})
 
 const api: IpcApi = {
+  getTheme: async () => ({ ...theme }),
+  onThemeChanged: (callback) => {
+    themeListeners.add(callback)
+    return () => { themeListeners.delete(callback) }
+  },
   getData: () => ipcRenderer.invoke('get-data'),
   savePlatform: (platform, original) => ipcRenderer.invoke('save-platform', platform, original),
   deletePlatform: (id) => ipcRenderer.invoke('delete-platform', id),

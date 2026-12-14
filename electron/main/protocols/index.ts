@@ -1,7 +1,9 @@
-export { decodeRequest, encodeRequest } from './requests'
+export { decodeRequest, encodeRequest, encodeRequestWithContext } from './requests'
 export { decodeResponse, encodeResponse, decodeError, encodeErrorBody } from './responses'
 export { pipeConvertedStream, readSSE, aggregateStream } from './stream'
 export {
   ProtocolConversionError, normalizeStopReason, usageTotal, emptyUsage,
-  type IRRequest, type IRResponse, type IRUsage, type IRPart, type IRError, type IRStreamEvent, type StopReason
+  clearThoughtSignatures,
+  type IRRequest, type IRResponse, type IRUsage, type IRPart, type IRError, type IRStreamEvent, type StopReason,
+  type ToolNameMapper
 } from './ir'

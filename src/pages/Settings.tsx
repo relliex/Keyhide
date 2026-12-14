@@ -1,4 +1,5 @@
 import { UnsavedChangesGuard } from '../components/UnsavedChangesGuard'
+import { PageSections, usePageSection } from '../components/PageSections'
 import { useState, type FormEvent } from 'react'
 import { useAppStore } from '../stores/app'
 import { Card, Button, Input, Select, Toggle, Badge, Modal, EmptyState, PageHeader, SettingRow } from '../components/ui'
@@ -6,14 +7,14 @@ import {
   Settings as SettingsIcon, Download, Upload, Route, Shield, Zap, Info,
   Trash2, RotateCcw, AlertTriangle, CheckCircle2, Loader2, Save
 } from 'lucide-react'
-import type { AppSettings, RouteMode, ApiProtocol, KeyErrorPolicy } from '../../electron/shared/types'
+import type { AppSettings, RouteMode, ApiProtocol, KeyErrorPolicy, ThemePreference } from '../../electron/shared/types'
 import { PROTOCOL_OPTIONS, protocolLabel } from '../../electron/shared/protocols'
 import { APP_VERSION } from '../../electron/shared/version'
 import { errorMessage } from '../lib/utils'
 
 type RoutingDraft = Pick<AppSettings, 'routeMode' | 'defaultPlatformId'>
 type ToggleSetting = 'autoStartProxy' | 'minimizeToTray' | 'enableModelAliases'
-type BusyAction = 'routing' | ToggleSetting | 'keyErrorPolicy' | 'readImport' | 'import' | 'export' | 'reset' | 'clear' | null
+type BusyAction = 'routing' | ToggleSetting | 'theme' | 'keyErrorPolicy' | 'readImport' | 'import' | 'export' | 'reset' | 'clear' | null
 type RoutePreview = { platformId: string | null; platformName: string | null; reason: string; error?: string; requestedModel?: string; resolvedModel?: string | null; downstreamProtocol?: ApiProtocol; upstreamProtocol?: ApiProtocol; conversion?: 'native' | 'convert' }
 type ImportPreview = {
   content: string
@@ -41,6 +42,9 @@ const keyErrorPolicyOptions: { value: KeyErrorPolicy; label: string }[] = [
   { value: 'ignore', label: '完全忽略错误（不冷却、不禁用）' },
   { value: 'disable', label: '出错即禁用 Key（手动恢复）' }
 ]
+const themeLabels: Record<ThemePreference, string> = { system: '跟随系统', light: '浅色', dark: '深色' }
+const themeOptions = (['system', 'light', 'dark'] as const).map((value) => ({ value, label: themeLabels[value] }))
+
 const previewPaths: Record<ApiProtocol, string> = {
   'openai-chat': '/v1/chat/completions',
   'openai-responses': '/v1/responses',
@@ -59,7 +63,9 @@ export function Settings() {
   const showToast = useAppStore((s) => s.showToast)
   const resetStats = useAppStore((s) => s.resetStats)
   const clearAllData = useAppStore((s) => s.clearAllData)
+  const importConfig = useAppStore((s) => s.importConfig)
 
+  const [section, setSection] = usePageSection(['routing', 'general', 'data'], 'routing')
   const [routingDraft, setRoutingDraft] = useState<RoutingDraft | null>(null)
   const [routingError, setRoutingError] = useState('')
   const [busyAction, setBusyAction] = useState<BusyAction>(null)
@@ -160,6 +166,23 @@ export function Settings() {
     }
   }
 
+  async function handleTheme(next: ThemePreference) {
+    if (busy || !data || next === data.settings.theme) return
+    setBusyAction('theme')
+    setActionError('')
+    try {
+      // Save exactly one preference: never publish a proposed mode or routingDraft.
+      await saveSettings({ theme: next })
+      showToast({ type: 'success', message: `外观已切换为「${themeLabels[next]}」` })
+    } catch (err) {
+      const message = `外观保存失败：${errorMessage(err)}`
+      setActionError(message)
+      showToast({ type: 'error', message })
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   async function handlePreview(event: FormEvent) {
     event.preventDefault()
     if (previewing || busy) return
@@ -211,20 +234,12 @@ export function Settings() {
     setBusyAction('import')
     setImportError('')
     try {
-      const result = await window.api.importConfig(importPreview.content)
-      if (!result.success) throw new Error(result.message)
+      await importConfig(importPreview.content)
       setImportPreview(null)
       setRoutingDraft(null)
       setRoutingError('')
       setPreviewResult(null)
-      showToast({ type: 'success', message: result.message || '配置已导入' })
-      try {
-        await loadData()
-      } catch (err) {
-        const message = `配置已导入，但界面刷新失败：${errorMessage(err)}。请重新读取本机数据。`
-        setActionError(message)
-        showToast({ type: 'error', message })
-      }
+      showToast({ type: 'success', message: '配置已导入' })
     } catch (err) {
       const message = errorMessage(err)
       setImportError(message)
@@ -316,7 +331,7 @@ export function Settings() {
   return (
     <div className="page-shell">
       <UnsavedChangesGuard dirty={routingDirty} />
-      <PageHeader title="设置与路由" description="路由更改需保存后生效；全局开关会立即保存到本机。" />
+      <PageHeader title="设置与路由" description="路由规则、应用偏好与本地数据，各自独立管理。" action={routingDirty && section !== 'routing' ? <Button variant="secondary" onClick={() => setSection('routing')}>查看未保存的路由</Button> : undefined} />
 
       {error && <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger/5 p-3 text-sm">
         <p className="text-text-secondary">读取配置失败：{error}。当前显示上次读取的设置。</p>
@@ -327,6 +342,8 @@ export function Settings() {
         <Button variant="ghost" size="sm" onClick={() => setActionError('')}>关闭提示</Button>
       </div>}
 
+      <PageSections label="设置分组" value={section} onChange={setSection} sections={[{ value: 'routing', label: '路由规则', icon: <Route size={15} />, count: routingDirty ? 1 : 0 }, { value: 'general', label: '应用偏好', icon: <SettingsIcon size={15} /> }, { value: 'data', label: '备份与数据', icon: <Shield size={15} /> }]}>{{
+      routing: <>
       <div className="settings-grid mb-6">
         <Card>
           <div className="section-heading"><h2 className="flex items-center gap-2"><Route className="h-4 w-4 text-accent" />请求路由</h2></div>
@@ -402,10 +419,8 @@ export function Settings() {
       </Card>
 
       <Card className="mb-6">
-        <div className="section-heading"><h2 className="flex items-center gap-2"><Zap className="h-4 w-4 text-accent" />启动与容错</h2></div>
+        <div className="section-heading"><h2 className="flex items-center gap-2"><Shield className="h-4 w-4 text-accent" />Key 故障与恢复</h2></div>
         <div className="divide-y divide-border">
-          <SettingRow title="自动启动代理服务" description="下次启动 Keyhide 时自动开启代理。不会改变本次服务运行状态。">{toggleControl('autoStartProxy')}</SettingRow>
-          <SettingRow title="关闭窗口后留在托盘" description="关闭窗口时保留后台服务；可从系统托盘重新打开或退出 Keyhide。">{toggleControl('minimizeToTray')}</SettingRow>
           <SettingRow title="Key 故障处理方式" description="决定 401、403、429、服务端和网络故障对 Key 的影响。请求参数类错误不会改变 Key 状态。">
             <div className="flex items-center gap-3">
               {busyAction === 'keyErrorPolicy' && <Loader2 className="h-4 w-4 animate-spin text-text-secondary" role="status" aria-label="正在保存" />}
@@ -421,6 +436,20 @@ export function Settings() {
         </div>
       </Card>
 
+      </>,
+      general: <>
+        <Card className="mb-6">
+          <div className="section-intro"><SettingsIcon size={18} /><div><h2>外观</h2><p>立即保存到本机，不影响未保存的路由或当前页面。</p></div></div>
+          <SettingRow title="颜色主题" description="选择浅色、深色，或随操作系统的外观自动变化。">
+            <div className="flex items-center gap-3">
+              {busyAction === 'theme' && <Loader2 className="h-4 w-4 animate-spin text-text-secondary" role="status" aria-label="正在保存外观" />}
+              <Select aria-label="颜色主题" value={data.settings.theme ?? 'system'} onChange={(value) => void handleTheme(value as ThemePreference)} disabled={busy} options={themeOptions} className="w-36" />
+            </div>
+          </SettingRow>
+        </Card>
+        <Card><div className="section-intro"><SettingsIcon size={18} /><div><h2>启动与后台运行</h2><p>这些偏好会立即保存到本机，不会改变当前的服务状态。</p></div></div><SettingRow title="自动启动代理服务" description="下次启动 Keyhide 时自动开启代理。不会改变本次服务运行状态。">{toggleControl('autoStartProxy')}</SettingRow><SettingRow title="关闭窗口后留在托盘" description="关闭窗口时保留后台服务；可从系统托盘重新打开或退出 Keyhide。">{toggleControl('minimizeToTray')}</SettingRow><div className="mt-6 border-t border-border pt-5 text-xs text-text-muted"><p className="font-medium text-text-secondary">Keyhide v{APP_VERSION}</p><p className="mt-2">本地 API 密钥保护与透明转发，配置加密保存在本机。</p></div></Card>
+      </>,
+      data: <>
       <Card className="mb-6">
         <div className="section-heading"><h2 className="flex items-center gap-2"><Shield className="h-4 w-4 text-accent" />配置备份与恢复</h2></div>
         <div className="divide-y divide-border">
@@ -449,6 +478,8 @@ export function Settings() {
         <div className="flex items-center gap-2"><span className="font-semibold text-text-secondary">Keyhide</span><Badge>v{APP_VERSION}</Badge><span>本地 API 密钥保护与透明转发</span></div>
         <span>Anthropic / OpenAI Chat / OpenAI Responses / Gemini</span>
       </div>
+      </>
+      }}</PageSections>
 
       <Modal open={Boolean(importPreview)} onClose={() => { if (!busy) { setImportPreview(null); setImportError('') } }} title="预览并确认导入" width="640px" busy={busyAction === 'import'} footer={<>
         <Button variant="secondary" disabled={busy} onClick={() => { setImportPreview(null); setImportError('') }}>取消</Button>

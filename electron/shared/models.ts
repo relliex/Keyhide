@@ -1,27 +1,80 @@
 import type { ModelAlias, UpstreamPlatform } from './types'
 
-export function modelAliasEntry(platform: UpstreamPlatform, model: string): ModelAlias | undefined {
-  return platform.modelAliases?.find((entry) => entry.model === model)
+type ModelIndex = {
+  models: Set<string>
+  byModel: Map<string, ModelAlias>
+  exactAliases: Map<string, ModelAlias[]>
+  strippedAliases: Map<string, ModelAlias[]>
+  publicNames?: string[]
+}
+const modelIndexes = new WeakMap<UpstreamPlatform['models'], WeakMap<UpstreamPlatform['modelAliases'], ModelIndex>>()
+
+function modelIndex(platform: UpstreamPlatform): ModelIndex {
+  let byAliases = modelIndexes.get(platform.models)
+  if (!byAliases) { byAliases = new WeakMap(); modelIndexes.set(platform.models, byAliases) }
+  let index = byAliases.get(platform.modelAliases)
+  if (index) return index
+  index = { models: new Set(platform.models), byModel: new Map(), exactAliases: new Map(), strippedAliases: new Map() }
+  for (const entry of platform.modelAliases) {
+    if (!index.byModel.has(entry.model)) index.byModel.set(entry.model, entry)
+    for (const alias of entry.aliases) {
+      const exact = index.exactAliases.get(alias) || []
+      if (!exact.includes(entry)) exact.push(entry)
+      index.exactAliases.set(alias, exact)
+      if (/\[1m\]$/i.test(alias)) {
+        const base = alias.replace(/\[1m\]$/i, '')
+        const stripped = index.strippedAliases.get(base) || []
+        if (!stripped.includes(entry)) stripped.push(entry)
+        index.strippedAliases.set(base, stripped)
+      }
+    }
+  }
+  byAliases.set(platform.modelAliases, index)
+  return index
 }
 
-/** 下游请求名称 → 实际路由模型。隐藏原名只是目录展示，已知真实名称仍可直接请求。 */
-export function resolveRequestedModel(platform: UpstreamPlatform, requested: string, aliasesEnabled: boolean): string {
-  if (!aliasesEnabled || !requested) return requested
-  const entry = platform.modelAliases?.find((item) => item.aliases?.includes(requested))
-  return entry ? entry.model : requested
+export function hasDeclaredModel(platform: UpstreamPlatform, model: string): boolean {
+  return modelIndex(platform).models.has(model)
+}
+
+export function hasExactModelAlias(platform: UpstreamPlatform, model: string): boolean {
+  return modelIndex(platform).exactAliases.has(model)
+}
+
+export function modelAliasEntry(platform: UpstreamPlatform, model: string): ModelAlias | undefined {
+  return modelIndex(platform).byModel.get(model)
+}
+
+/** 精确声明优先；[1m] 只匹配已配置的别名，不改写任意真实模型名称。 */
+export function requestedModelAliasEntries(platform: UpstreamPlatform, requested: string, aliasesEnabled: boolean, allowAliasSuffix = true): ModelAlias[] {
+  if (!aliasesEnabled || !requested || hasDeclaredModel(platform, requested)) return []
+  const index = modelIndex(platform)
+  const exact = index.exactAliases.get(requested) || []
+  if (exact.length || !allowAliasSuffix) return [...exact]
+  if (/\[1m\]$/i.test(requested)) return [...(index.exactAliases.get(requested.replace(/\[1m\]$/i, '')) || [])]
+  return [...(index.strippedAliases.get(requested) || [])]
+}
+
+/** 下游请求名称 → 实际路由模型；不在歧义别名之间猜测。 */
+export function resolveRequestedModel(platform: UpstreamPlatform, requested: string, aliasesEnabled: boolean, allowAliasSuffix = true): string {
+  const entries = requestedModelAliasEntries(platform, requested, aliasesEnabled, allowAliasSuffix)
+  return entries.length === 1 ? entries[0].model : requested
 }
 
 /** 一个平台对下游公开的模型名称。失效映射（真实模型已不在目录）不会公开。 */
 export function publicModelNames(platform: UpstreamPlatform, aliasesEnabled: boolean): string[] {
+  const index = modelIndex(platform)
+  if (!aliasesEnabled) return [...index.models].sort()
+  if (index.publicNames) return [...index.publicNames]
   const names = new Set<string>()
   for (const model of platform.models) {
-    if (!aliasesEnabled) { names.add(model); continue }
-    const entry = modelAliasEntry(platform, model)
+    const entry = index.byModel.get(model)
     if (!entry) { names.add(model); continue }
     for (const alias of entry.aliases) names.add(alias)
     if (entry.showOriginal) names.add(model)
   }
-  return [...names].sort()
+  index.publicNames = [...names].sort()
+  return [...index.publicNames]
 }
 
 /** 一个平台里实际可用的模型（用于目录与路由）。 */
@@ -30,7 +83,7 @@ export function routableModelNames(platform: UpstreamPlatform, aliasesEnabled: b
 }
 
 export function invalidAliasModels(platform: UpstreamPlatform): string[] {
-  return (platform.modelAliases || []).filter((entry) => !platform.models.includes(entry.model)).map((entry) => entry.model)
+  return platform.modelAliases.filter((entry) => !hasDeclaredModel(platform, entry.model)).map((entry) => entry.model)
 }
 
 /** 前端保存前的快速检查；后端仍有权威校验。 */

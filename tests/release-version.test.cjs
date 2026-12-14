@@ -1,0 +1,26 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const { Packager } = require('app-builder-lib/out/packager')
+const { AppInfo } = require('app-builder-lib/out/appInfo')
+
+const project = path.resolve(__dirname, '..')
+
+test('public version, source package, lockfile and Windows build metadata agree', async () => {
+  const metadata = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'))
+  const lock = JSON.parse(fs.readFileSync(path.join(project, 'package-lock.json'), 'utf8'))
+  const shared = fs.readFileSync(path.join(project, 'electron/shared/version.ts'), 'utf8')
+  const publicVersion = metadata.build.extraMetadata.version
+  assert.equal(metadata.version, '1.2.0-preview')
+  assert.equal(lock.version, metadata.version)
+  assert.equal(lock.packages[''].version, metadata.version)
+  assert.equal(publicVersion, '1.2.0-preview')
+  assert(shared.includes(`APP_VERSION = '${publicVersion}'`))
+  const packager = new Packager({ projectDir: project })
+  await packager.validateConfig()
+  const appInfo = new AppInfo(packager, null)
+  assert.equal(appInfo.version, publicVersion)
+  assert.equal(appInfo.buildVersion, publicVersion)
+  assert.equal(appInfo.getVersionInWeirdWindowsForm(), `${publicVersion.replace(/-.*$/, '')}.0`)
+})

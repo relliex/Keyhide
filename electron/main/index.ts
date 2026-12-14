@@ -1,6 +1,6 @@
 import { app, BrowserWindow, Tray, Menu, nativeImage, dialog } from 'electron'
 import { join } from 'node:path'
-import { createWindow, getMainWindow, setQuitting } from './window'
+import { createWindow, getMainWindow, setQuitting, synchronizeAppearance } from './window'
 import { registerIpc } from './ipc'
 import { loadData, flushData } from './database'
 import { startProxy, stopProxy, setEmitCallbacks } from './proxy-server'
@@ -34,6 +34,7 @@ else {
   app.whenReady().then(async () => {
     try {
       loadData()
+      synchronizeAppearance()
       setEmitCallbacks(
         (log) => {
           const win = getMainWindow()

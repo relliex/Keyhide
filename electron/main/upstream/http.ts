@@ -1,9 +1,11 @@
 import http, { type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders } from 'http'
 import https from 'https'
+import { decodeBoundedErrorBody, upstreamErrorDetail, isQuotaError } from './errors'
 import type { ApiProtocol, UpstreamPlatform, UpstreamKey } from '../../shared/types'
 import { protocolFromRoutePrefix } from '../../shared/protocols'
+import { APP_VERSION } from '../../shared/version'
 
-export const BACKEND_VERSION = '1.1.2'
+export const BACKEND_VERSION = APP_VERSION
 const hopByHop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
 const protocolHeaders = ['anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access', 'openai-beta', 'openai-organization', 'openai-project', 'x-stainless-arch', 'x-stainless-lang', 'x-stainless-os', 'x-stainless-package-version', 'x-stainless-retry-count', 'x-stainless-runtime', 'x-stainless-runtime-version', 'x-stainless-timeout', 'x-goog-api-key']
 
@@ -56,7 +58,15 @@ export function splitProxyPath(path: string): SplitProxyPath {
   const queryIndex = path.indexOf('?')
   const pathname = queryIndex < 0 ? path : path.slice(0, queryIndex)
   const query = queryIndex < 0 ? '' : path.slice(queryIndex)
+  if (pathname.includes('\\')) throw new Error('请求路径包含非法分隔符')
   const segments = pathname.split('/').filter(Boolean)
+  for (const segment of segments) {
+    let decoded: string
+    try { decoded = decodeURIComponent(segment) } catch { throw new Error('请求路径编码无效') }
+    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+      throw new Error('请求路径不允许包含目录穿越段')
+    }
+  }
   const decodePlatformId = (value: string): string => {
     const platformId = decodeURIComponent(value)
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(platformId)) throw new Error('平台 ID 无效')
@@ -93,10 +103,13 @@ export function stripClientCredentialQuery(path: string): string {
   const index = path.indexOf('?')
   if (index < 0) return path
   const query = path.slice(index + 1)
-  if (!/(?:^|&)key=/i.test(query)) return path
-  const params = new URLSearchParams(query)
-  for (const name of [...params.keys()]) if (name.toLowerCase() === 'key') params.delete(name)
-  const next = params.toString()
+  const retained = query.split('&').filter((part) => {
+    const name = part.split('=', 1)[0]
+    try { return decodeURIComponent(name.replace(/\+/g, ' ')).toLowerCase() !== 'key' }
+    catch { return true }
+  })
+  if (retained.length === query.split('&').length) return path
+  const next = retained.join('&')
   return `${path.slice(0, index)}${next ? `?${next}` : ''}`
 }
 
@@ -110,10 +123,21 @@ export function buildUpstreamUrl(baseUrl: string, incomingPath: string): URL {
   const basePath = url.pathname.replace(/\/+$/, '')
   const targetRoot = /^\/(v1beta|v1)(?:\/|$)/.exec(path)?.[1]
   const baseRoot = /(?:^|\/)(v1beta|v1)$/.exec(basePath)?.[1]
-  // Only strip when the base and target root match; /v1 base + /v1beta target must not collapse.
-  if (targetRoot && baseRoot === targetRoot) path = path.slice(targetRoot.length + 1)
-  else if (basePath.endsWith('/v1') && (path === '/v1' || path.startsWith('/v1/'))) path = path.slice(3)
-  url.pathname = `${basePath}${path || '/'}`
+  let expectedPrefix = basePath
+  if (targetRoot && baseRoot === targetRoot) {
+    path = path.slice(targetRoot.length + 1)
+    url.pathname = `${basePath}${path || '/'}`
+  } else if (targetRoot && baseRoot && baseRoot !== targetRoot) {
+    // Avoid doubling /v1/v1beta/... when a Gemini platform baseUrl specifies /v1 and generation targets /v1beta.
+    const parent = basePath.slice(0, -(baseRoot.length + 1))
+    expectedPrefix = `${parent}/${targetRoot}`
+    url.pathname = `${parent}${path}`
+  } else {
+    url.pathname = `${basePath}${path || '/'}`
+  }
+  if (expectedPrefix && url.pathname !== expectedPrefix && !url.pathname.startsWith(`${expectedPrefix}/`)) {
+    throw new Error('上游路径越界')
+  }
   const baseQuery = url.search.slice(1)
   url.search = baseQuery && query ? `${baseQuery}&${query}` : baseQuery || query
   return url
@@ -189,19 +213,20 @@ export function retryAfterMilliseconds(value: string | string[] | undefined): nu
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined
 }
 
-export function hasQuotaError(body: Buffer): boolean {
+export function hasQuotaError(body: Buffer, contentEncoding?: string): boolean {
+  const decoded = decodeBoundedErrorBody(body, contentEncoding)
+  if (!decoded) return false
   try {
-    const parsed = JSON.parse(body.toString('utf8'))
-    const error = parsed.error
-    const code = String(error?.code || error?.type || '')
-    return /^(insufficient_quota|quota_exhausted|billing_hard_limit_reached|credit_balance_too_low)$/.test(code)
+    const error = upstreamErrorDetail(JSON.parse(decoded.toString('utf8')))
+    return !!error && isQuotaError(error)
   } catch { return false }
 }
 
-export function canRetry(method: string, statusCode: number, headers: IncomingHttpHeaders, error?: unknown): boolean {
-  // Credential/rate-limit rejections are safe to fail over. Do not replay a possibly completed paid or mutating POST after a timeout/5xx without an idempotency key.
+export function canRetry(method: string, statusCode: number, _headers: IncomingHttpHeaders, error?: unknown): boolean {
+  // Idempotency keys belong to an upstream's own domain, not arbitrary platforms
+  // or credentials chosen by failover. Never replay a possibly completed POST.
   if ([401, 403, 429].includes(statusCode)) return true
-  const safe = ['GET', 'HEAD', 'OPTIONS'].includes(method) || !!headers['idempotency-key']
+  const safe = ['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase())
   if (error) return safe || ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes((error as NodeJS.ErrnoException).code || '')
   return safe && statusCode >= 500 && statusCode <= 504
 }

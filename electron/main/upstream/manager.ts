@@ -1,6 +1,7 @@
 import type { UpstreamPlatform, UpstreamKey, RouteMode } from '../../shared/types'
 import { loadData, updateKeyStatus } from '../database'
 import { publicModelNames, resolveRequestedModel } from '../../shared/models'
+import { modelRouteCandidates } from '../../shared/model-routing'
 
 export interface SelectionResult { platform: UpstreamPlatform; key: UpstreamKey; requestedModel: string; resolvedModel: string }
 export interface RoutePreview {
@@ -14,57 +15,35 @@ export interface RoutePreview {
   downstreamProtocol?: 'anthropic' | 'openai-chat' | 'openai-responses' | 'gemini'
   conversion?: 'native' | 'convert'
 }
-interface Cooldown { until: number; credential: string; error: string }
+interface Cooldown { until: number; credential: string; error: string; errorStreak: number }
 const lastRoundRobinKey = new Map<string, string>()
 const cooldowns = new Map<string, Cooldown>()
 const identity = (platformId: string, keyId: string): string => `${platformId}:${keyId}`
 
 export function clearRoutingState(): void { lastRoundRobinKey.clear(); cooldowns.clear() }
 
-function supportsModel(platform: UpstreamPlatform, model: string): boolean {
-  return !model || platform.models.length === 0 || platform.models.includes(model)
-}
-
 export function findPlatformsByModel(model: string): UpstreamPlatform[] {
-  const { settings, platforms } = loadData()
-  return platforms.filter((platform) => platform.enabled && supportsModel(platform, resolveRequestedModel(platform, model, settings.enableModelAliases)))
+  return routeCandidates(model, 'auto', null).platforms
 }
 
-/** Explicit paths are pinned; model/path modes never silently send a request to an unrelated platform. */
-function routeCandidates(model: string, routeMode: RouteMode, defaultPlatformId: string | null, preferredPlatformId?: string): { platforms: UpstreamPlatform[]; reason: string; aliasesEnabled: boolean } {
-  const data = loadData()
-  const aliasesEnabled = data.settings.enableModelAliases
-  const enabled = data.platforms.filter((platform) => platform.enabled)
-  if (preferredPlatformId) {
-    return { platforms: enabled.filter((platform) => platform.id === preferredPlatformId), reason: '请求路径明确指定平台（不会切换到其他平台）', aliasesEnabled }
-  }
-  if (routeMode === 'by-path') {
-    return { platforms: enabled.filter((platform) => platform.id === defaultPlatformId), reason: '按路径模式使用默认平台（未设置默认平台时不自动兜底）', aliasesEnabled }
-  }
-  const matches = (platform: UpstreamPlatform): boolean => {
-    const real = resolveRequestedModel(platform, model, aliasesEnabled)
-    if (routeMode === 'by-model') return !!model && platform.models.includes(real)
-    return supportsModel(platform, real)
-  }
-  const platforms = enabled.filter(matches)
-  // Exact declarations precede platforms with an unknown/empty catalog.
-  platforms.sort((a, b) => Number(b.models.includes(resolveRequestedModel(b, model, aliasesEnabled))) - Number(a.models.includes(resolveRequestedModel(a, model, aliasesEnabled))))
-  if (routeMode === 'auto' && defaultPlatformId) {
-    const index = platforms.findIndex((platform) => platform.id === defaultPlatformId)
-    if (index > 0) platforms.unshift(platforms.splice(index, 1)[0])
-  }
-  return { platforms, reason: !model ? '请求没有 model，使用默认/首个可用平台' : routeMode === 'auto' ? '自动匹配模型，支持该模型的默认平台优先' : '严格按平台模型列表精确匹配（空模型列表不参与匹配）', aliasesEnabled }
+function routeCandidates(model: string, routeMode: RouteMode, defaultPlatformId: string | null, preferredPlatformId?: string) {
+  return modelRouteCandidates(loadData(), model, routeMode, defaultPlatformId, preferredPlatformId)
 }
 
 export function keyRetryAt(platform: UpstreamPlatform, key: UpstreamKey): number | undefined {
-  const id = identity(platform.id, key.id)
+  return currentCooldown(platform.id, key)?.until
+}
+
+function currentCooldown(platformId: string, key: UpstreamKey): Cooldown | undefined {
+  const id = identity(platformId, key.id)
   const cooldown = cooldowns.get(id)
   if (!cooldown) return undefined
-  if (cooldown.credential !== key.key || cooldown.error !== key.lastError || key.status !== 'error' || cooldown.until <= Date.now()) {
+  // Runtime writes refresh this fingerprint; manual resets, reactivation and replacement do not.
+  if (cooldown.credential !== key.key || cooldown.error !== key.lastError || cooldown.errorStreak !== key.errorStreak || key.status !== 'error' || cooldown.until <= Date.now()) {
     cooldowns.delete(id)
     return undefined
   }
-  return cooldown.until
+  return cooldown
 }
 
 function keyAvailable(platform: UpstreamPlatform, key: UpstreamKey): boolean {
@@ -72,10 +51,10 @@ function keyAvailable(platform: UpstreamPlatform, key: UpstreamKey): boolean {
 }
 
 export function selectUpstream(model: string, routeMode: RouteMode, defaultPlatformId: string | null, preferredPlatformId?: string, excluded: ReadonlySet<string> = new Set(), dryRun = false): SelectionResult | null {
-  const { platforms, aliasesEnabled } = routeCandidates(model, routeMode, defaultPlatformId, preferredPlatformId)
+  const { platforms, aliasesEnabled, allowAliasSuffix } = routeCandidates(model, routeMode, defaultPlatformId, preferredPlatformId)
   for (const platform of platforms) {
     const key = selectKey(platform, excluded, dryRun)
-    if (key) return { platform, key, requestedModel: model, resolvedModel: resolveRequestedModel(platform, model, aliasesEnabled) }
+    if (key) return { platform, key, requestedModel: model, resolvedModel: resolveRequestedModel(platform, model, aliasesEnabled, allowAliasSuffix) }
   }
   return null
 }
@@ -128,13 +107,16 @@ export function selectKey(platform: UpstreamPlatform, excluded: ReadonlySet<stri
 export function markKeySuccess(platformId: string, keyId: string, tokens: number, expectedCredential?: string): void {
   const key = loadData().platforms.find((platform) => platform.id === platformId)?.keys.find((item) => item.id === keyId)
   if (!key || (expectedCredential !== undefined && key.key !== expectedCredential)) return
-  cooldowns.delete(identity(platformId, keyId))
+  const cooldown = currentCooldown(platformId, key)
   const quotaUsed = Math.min(Number.MAX_SAFE_INTEGER, key.quotaUsed + (Number.isFinite(tokens) ? Math.max(0, tokens) : 0))
+  const status = key.status === 'disabled' || key.status === 'exhausted' ? key.status : key.quotaLimit > 0 && quotaUsed >= key.quotaLimit ? 'exhausted' : cooldown ? 'error' : 'active'
+  if (status !== 'error') cooldowns.delete(identity(platformId, keyId))
   updateKeyStatus(platformId, keyId, {
     requestCount: Math.min(Number.MAX_SAFE_INTEGER, key.requestCount + 1), quotaUsed,
-    errorStreak: 0, lastError: null, lastUsedAt: Date.now(),
+    // Another in-flight success is not evidence that the provider's future retry limit ended.
+    errorStreak: status === 'error' ? key.errorStreak : 0, lastError: status === 'error' ? key.lastError : null, lastUsedAt: Date.now(),
     // A request completing after a manual disable must not re-enable that Key.
-    status: key.status === 'disabled' || key.status === 'exhausted' ? key.status : key.quotaLimit > 0 && quotaUsed >= key.quotaLimit ? 'exhausted' : 'active'
+    status
   })
 }
 
@@ -149,22 +131,29 @@ export function markKeyError(platformId: string, keyId: string, error: string, s
   const data = loadData()
   const key = data.platforms.find((platform) => platform.id === platformId)?.keys.find((item) => item.id === keyId)
   if (!key || (expectedCredential !== undefined && key.key !== expectedCredential)) return
+  const id = identity(platformId, keyId)
+  const cooldown = currentCooldown(platformId, key)
   const fault = statusCode === 401 || statusCode === 403 || statusCode === 429 || statusCode >= 500 || statusCode === 0
   const streak = fault ? Math.min(Number.MAX_SAFE_INTEGER, key.errorStreak + 1) : key.errorStreak
   const message = error.slice(0, 4096)
   let status = key.status
   if (status !== 'disabled' && status !== 'exhausted' && fault) {
     const policy = data.settings.keyErrorPolicy
-    if (policy === 'disable') status = 'disabled'
+    if (policy === 'disable') { status = 'disabled'; cooldowns.delete(id) }
     else if (policy === 'ignore') {
       // 完全忽略故障：不冷却、不改状态，只记录错误用于展示。
-      cooldowns.delete(identity(platformId, keyId))
+      cooldowns.delete(id)
     } else {
       status = 'error'
       const baseDelay = quotaExhausted ? 300000 : statusCode === 429 ? 30000 : Math.min(60000, 1000 * 2 ** Math.min(streak - 1, 6))
       const delay = retryAfterMs ?? baseDelay
-      cooldowns.set(identity(platformId, keyId), { until: Date.now() + Math.max(100, Math.min(delay, 86400000)), credential: key.key, error: message })
+      const until = Math.max(cooldown?.until ?? 0, Date.now() + Math.max(100, Math.min(delay, 86400000)))
+      cooldowns.set(id, { until, credential: key.key, error: message, errorStreak: streak })
     }
+  } else if (cooldown) {
+    // Unrelated client errors may change diagnostics, but not a provider's outstanding deadline.
+    cooldown.error = message
+    cooldown.errorStreak = streak
   }
   updateKeyStatus(platformId, keyId, { requestCount: Math.min(Number.MAX_SAFE_INTEGER, key.requestCount + 1), errorStreak: streak, lastError: message, lastUsedAt: Date.now(), status })
 }
