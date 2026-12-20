@@ -981,11 +981,14 @@ test('dedicated /chat /responses /claude /gemini entries identify the actual end
   // 模型列表必须由 Keyhide 本地应答，带分页参数也不能落到不支持该路径的上游。
   assert.equal(f.calls.length, 5)
 
-  // Gemini 原生 v1 路径接受；服务端内置可执行代码历史必须本地拒绝，而 thoughtSignature 可剥离转发。
-  const geminiV1Unsupported = await post(f, '/gemini/v1/models/gpt-6.1-sol:generateContent', { contents: [{ role: 'user', parts: [{ text: 'hi' }, { executableCode: { language: 'PYTHON', code: '1' } }] }] })
-  assert.equal(geminiV1Unsupported.status, 400)
-  assert.match(geminiV1Unsupported.body.toString(), /contents\.parts/)
-  assert.equal(f.calls.length, 5)
+  // Gemini 原生 v1 路径接受；可执行代码历史平滑转为代码块文本，未知畸形块仍返回 400，thoughtSignature 剥离转发。
+  const geminiV1Exec = await post(f, '/gemini/v1/models/gpt-6.1-sol:generateContent', { contents: [{ role: 'user', parts: [{ text: 'hi' }, { executableCode: { language: 'PYTHON', code: 'print(1)' } }] }] })
+  assert.equal(geminiV1Exec.status, 200)
+  assert.match(f.calls[f.calls.length - 1].body.toString(), /```python\\nprint\(1\)\\n```/)
+  const geminiV1Malformed = await post(f, '/gemini/v1/models/gpt-6.1-sol:generateContent', { contents: [{ role: 'user', parts: [{ text: 'hi' }, { unknownVendorPart: 123 }] }] })
+  assert.equal(geminiV1Malformed.status, 400)
+  assert.match(geminiV1Malformed.body.toString(), /contents\.parts/)
+  assert.equal(f.calls.length, 6)
   const plainGemini = await post(f, '/gemini/v1/models/gpt-6.1-sol:generateContent', { contents: [{ role: 'user', parts: [{ text: 'hi' }, { thoughtSignature: 'sig' }] }] })
   assert.equal(plainGemini.status, 200)
   assert.equal(f.calls[f.calls.length - 1].url, '/v1/responses')
@@ -1219,12 +1222,13 @@ test('late OpenAI stream usage reaches Anthropic clients so auto-compact can tra
   assert.equal(log.completionTokens, 7)
 })
 
-test('base64 images convert while external image URLs fail with a field-level 400', async (t) => {
+test('base64 and http(s) URL images convert natively without SSRF while local file:// URLs reject with 400', async (t) => {
   const f = await fixture(t)
   const url = await f.upstream((call, res) => {
     const body = JSON.parse(call.body.toString())
     const inline = body.contents[0].parts.find((part) => part.inlineData)
-    jsonResponse(res, { candidates: [{ content: { role: 'model', parts: [{ text: inline ? inline.inlineData.data : 'none' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1 } })
+    const file = body.contents[0].parts.find((part) => part.fileData)
+    jsonResponse(res, { candidates: [{ content: { role: 'model', parts: [{ text: inline ? inline.inlineData.data : file ? file.fileData.fileUri : 'none' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1 } })
   })
   f.platform(url, ['google-key'], { upstreamProtocol: 'gemini', models: ['gemini-model'], type: 'custom' })
   await f.start()
@@ -1236,12 +1240,18 @@ test('base64 images convert while external image URLs fail with a field-level 40
   assert.equal(JSON.parse(converted.body.toString()).content[0].text, 'aGVsbG8=')
   const upstreamBody = JSON.parse(f.calls[0].body.toString())
   assert.deepEqual(upstreamBody.contents[0].parts[1], { inlineData: { mimeType: 'image/png', data: 'aGVsbG8=' } })
-  const rejected = await post(f, '/v1/messages', { model: 'gemini-model', max_tokens: 32, messages: [{ role: 'user', content: [
+  const urlConverted = await post(f, '/v1/messages', { model: 'gemini-model', max_tokens: 32, messages: [{ role: 'user', content: [
     { type: 'image', source: { type: 'url', url: 'https://example.com/cat.png' } }
+  ] }] })
+  assert.equal(urlConverted.status, 200)
+  assert.equal(JSON.parse(urlConverted.body.toString()).content[0].text, 'https://example.com/cat.png')
+  assert.deepEqual(JSON.parse(f.calls[1].body.toString()).contents[0].parts[0], { fileData: { mimeType: 'image/png', fileUri: 'https://example.com/cat.png' } })
+  const rejected = await post(f, '/v1/messages', { model: 'gemini-model', max_tokens: 32, messages: [{ role: 'user', content: [
+    { type: 'image', source: { type: 'url', url: 'file:///etc/passwd' } }
   ] }] })
   assert.equal(rejected.status, 400)
   assert.match(rejected.body.toString(), /image|图片/i)
-  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls.length, 2)
 })
 
 test('user images convert to Anthropic upstream from chat, responses and gemini inputs', async (t) => {
@@ -1387,7 +1397,7 @@ test('parallel streaming tool calls survive conversion to Gemini downstream', as
   assert.deepEqual(calls.find((call) => call.name === 'get_time').args, { tz: 'UTC' })
 })
 
-test('Anthropic server-side tool history blocks fail locally instead of disappearing', async (t) => {
+test('Anthropic server-side tool history blocks convert cleanly to readable assistant context', async (t) => {
   const f = await fixture(t)
   const url = await f.upstream(nonStreamUpstream('openai-chat'))
   f.platform(url, ['chat-key'], { upstreamProtocol: 'openai-chat', models: ['m-search'] })
@@ -1401,9 +1411,11 @@ test('Anthropic server-side tool history blocks fail locally instead of disappea
     ] },
     { role: 'user', content: 'thanks' }
   ] })
-  assert.equal(result.status, 400)
-  assert.match(result.body.toString(), /server_tool_use/)
-  assert.equal(f.calls.length, 0)
+  assert.equal(result.status, 200)
+  assert.equal(f.calls.length, 1)
+  const upstream = JSON.parse(f.calls[0].body.toString())
+  assert.match(upstream.messages[1].content, /server_tool_use:web_search/)
+  assert.match(upstream.messages[1].content, /found it/)
 })
 
 test('stream usage keeps cache details for Chat and Responses downstream', async (t) => {
@@ -1433,14 +1445,14 @@ test('stream usage keeps cache details for Chat and Responses downstream', async
   assert.equal(completed.response.usage.input_tokens_details.cached_tokens, 40)
 })
 
-test('unsupported cross-protocol parameters and upstream errors return protocol-shaped bodies', async (t) => {
+test('invalid cross-protocol parameters reject cleanly and upstream errors return protocol-shaped bodies', async (t) => {
   const f = await fixture(t)
   const url = await f.upstream((call, res) => jsonResponse(res, { type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } }, 429, { 'retry-after': '0.1' }))
   f.platform(url, ['anth-key'], { upstreamProtocol: 'anthropic', type: 'anthropic' })
   await f.start()
-  const rejected = await post(f, '/v1/chat/completions', { model: 'm', web_search_options: { search_context_size: 'medium' }, messages: [{ role: 'user', content: 'hi' }] })
+  const rejected = await post(f, '/v1/chat/completions', { model: 'm', reasoning_effort: 'invalid', messages: [{ role: 'user', content: 'hi' }] })
   assert.equal(rejected.status, 400)
-  assert.match(rejected.body.toString(), /web_search_options/)
+  assert.match(rejected.body.toString(), /reasoning_effort/)
   assert.equal(f.calls.length, 0)
   const upstreamError = await post(f, '/v1/responses', { model: 'm', input: 'hi' })
   assert.equal(upstreamError.status, 429)
@@ -1486,26 +1498,32 @@ test('non-stream downstream aggregates upstream SSE and forces upstream streamin
   assert.equal(f.db.getData().logs[0].stream, false)
 })
 
-test('meaningful reasoning controls and assistant images reject rather than silently disappear', async (t) => {
+test('invalid reasoning controls reject while advisory audio controls and assistant images degrade cleanly', async (t) => {
   const f = await fixture(t)
   f.platform(await f.upstream(nonStreamUpstream('openai-responses')), ['resp-key'], { upstreamProtocol: 'openai-responses', models: ['gpt6'] })
   await f.start()
-  const cases = [
+  const rejectedCases = [
     ['/v1/messages', { model: 'gpt6', max_tokens: 64, output_config: { effort: 'invalid' }, messages: [{ role: 'user', content: 'hi' }] }, /output_config/],
-    ['/v1/messages', { model: 'gpt6', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } }] }] }, /image/],
-    ['/v1/chat/completions', { model: 'gpt6', reasoning_effort: 'invalid', messages: [{ role: 'user', content: 'hi' }] }, /reasoning_effort/],
-    ['/v1/chat/completions', { model: 'gpt6', audio: { voice: 'alloy' }, messages: [{ role: 'user', content: 'hi' }] }, /audio/],
-    ['/v1/chat/completions', { model: 'gpt6', messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } }] }] }, /image/]
+    ['/v1/chat/completions', { model: 'gpt6', reasoning_effort: 'invalid', messages: [{ role: 'user', content: 'hi' }] }, /reasoning_effort/]
   ]
-  for (const [url, body, field] of cases) {
+  for (const [url, body, field] of rejectedCases) {
     const response = await post(f, url, body)
     assert.equal(response.status, 400)
     assert.match(response.body.toString(), field)
   }
   assert.equal(f.calls.length, 0)
+  const degradedCases = [
+    ['/v1/messages', { model: 'gpt6', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } }] }] }],
+    ['/v1/chat/completions', { model: 'gpt6', audio: { voice: 'alloy' }, messages: [{ role: 'user', content: 'hi' }] }],
+    ['/v1/chat/completions', { model: 'gpt6', messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } }] }] }]
+  ]
+  for (const [url, body] of degradedCases) {
+    const response = await post(f, url, body)
+    assert.equal(response.status, 200, response.body.toString())
+  }
   const valid = await post(f, '/v1/messages', { model: 'gpt6', max_tokens: 64, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } }] }] })
   assert.equal(valid.status, 200)
-  assert.equal(JSON.parse(f.calls[0].body).input[0].content[0].type, 'input_image')
+  assert.equal(JSON.parse(f.calls.at(-1).body).input[0].content[0].type, 'input_image')
 })
 
 test('streaming Responses reasoning items are skipped without leaking into downstream text', async (t) => {

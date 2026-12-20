@@ -12,10 +12,10 @@ test('public version, source package, lockfile and Windows build metadata agree'
   const lock = JSON.parse(fs.readFileSync(path.join(project, 'package-lock.json'), 'utf8'))
   const shared = fs.readFileSync(path.join(project, 'electron/shared/version.ts'), 'utf8')
   const publicVersion = metadata.build.extraMetadata.version
-  assert.equal(metadata.version, '1.2.0-preview')
+  assert.equal(metadata.version, '1.2.0')
   assert.equal(lock.version, metadata.version)
   assert.equal(lock.packages[''].version, metadata.version)
-  assert.equal(publicVersion, '1.2.0-preview')
+  assert.equal(publicVersion, '1.2.0')
   assert(shared.includes(`APP_VERSION = '${publicVersion}'`))
   const packager = new Packager({ projectDir: project })
   await packager.validateConfig()

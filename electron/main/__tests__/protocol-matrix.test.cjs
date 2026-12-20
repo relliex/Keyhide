@@ -672,7 +672,7 @@ for (const protocol of PROTOCOLS) {
     test(`same-protocol opaque bytes${retarget ? ' with model retarget' : ''} | ${protocol}`, async () => {
       const body = requestBody(protocol)
       body.vendor_extension = { untouched: '\\u5317', significant_number: 1.5 }
-      UNSUPPORTED[protocol][0][1](body) // Meaningful native-only options must survive same-protocol forwarding too.
+      DEGRADED_CONTROLS[protocol][0][1](body) // Meaningful native-only options must survive same-protocol forwarding too.
       const publicModel = `public-${protocol}`
       if (protocol !== 'gemini') body.model = retarget ? publicModel : 'm'
       // Noncanonical JSON whitespace, escape spelling, exponent, newline: not just deepEqual(JSON).
@@ -702,33 +702,43 @@ async function expectField400(downstream, upstream, mutate, field) {
   assert(errorText(result).includes(field), `400 must identify ${field}; got ${errorText(result)}`)
   assert.equal(result.calls.length, 0, 'invalid/unsupported request must not reach the provider')
 }
-const UNSUPPORTED = {
+const DEGRADED_CONTROLS = {
   anthropic: [
     ['container', (body) => { body.container = 'cntr_stateful' }],
     ['mcp_servers', (body) => { body.mcp_servers = [{ type: 'url', url: 'https://mcp.invalid', name: 'mcp' }] }]
   ],
   'openai-chat': [
     ['audio', (body) => { body.audio = { voice: 'alloy', format: 'wav' } }],
-    ['web_search_options', (body) => { body.web_search_options = { search_context_size: 'medium' } }]
+    ['web_search_options', (body) => { body.web_search_options = { search_context_size: 'medium' } }],
+    ['n', (body) => { body.n = 2 }]
   ],
   'openai-responses': [
     ['prompt', (body) => { body.prompt = { id: 'pmpt_server_only' } }],
-    ['input', (body) => { body.input = [{ type: 'item_reference', id: 'msg_server_only' }] }]
+    ['previous_response_id', (body) => { body.previous_response_id = 'resp_stateful' }],
+    ['background', (body) => { body.background = true }],
+    ['conversation', (body) => { body.conversation = 'conv_stateful' }]
   ],
   gemini: [
-    ['contents.parts', (body) => { body.contents.push({ role: 'model', parts: [{ executableCode: { language: 'PYTHON', code: 'print(1)' } }] }) }],
-    ['tools.googleSearch', (body) => { body.tools = [{ googleSearch: {} }] }]
+    ['contents.parts.executableCode', (body) => { body.contents.push({ role: 'model', parts: [{ executableCode: { language: 'PYTHON', code: 'print(1)' } }] }) }],
+    ['tools.googleSearch', (body) => { body.tools = [{ googleSearch: {} }] }],
+    ['cachedContent', (body) => { body.cachedContent = 'cachedContents/stateful' }],
+    ['generationConfig.candidateCount', (body) => { body.generationConfig = { candidateCount: 2 } }]
   ]
 }
-const RECOGNIZED_UNSUPPORTED = {
-  anthropic: [],
-  'openai-chat': [['n', (body) => { body.n = 2 }]],
-  'openai-responses': [['previous_response_id', (body) => { body.previous_response_id = 'resp_stateful' }], ['background', (body) => { body.background = true }], ['conversation', (body) => { body.conversation = 'conv_stateful' }]],
-  gemini: [['cachedContent', (body) => { body.cachedContent = 'cachedContents/stateful' }], ['generationConfig.candidateCount', (body) => { body.generationConfig = { candidateCount: 2 } }]]
-}
 for (const downstream of PROTOCOLS) for (const upstream of PROTOCOLS.filter((protocol) => protocol !== downstream)) {
-  for (const [field, mutate] of [...UNSUPPORTED[downstream], ...RECOGNIZED_UNSUPPORTED[downstream]]) {
-    test(`field-level 400 for ${field} | ${downstream} -> ${upstream}`, () => expectField400(downstream, upstream, mutate, field))
+  for (const [field, mutate] of DEGRADED_CONTROLS[downstream]) {
+    test(`vendor control degrades cleanly for ${field} | ${downstream} -> ${upstream}`, async () => {
+      const body = simpleBody(downstream)
+      mutate(body)
+      const result = await f.send(downstream, upstream, body, (_call, res) => json(res, fullResponse(upstream)))
+      assert.equal(result.status, 200, `Vendor control ${field} should degrade cleanly; got ${result.status}: ${result.body.toString()}`)
+      assert.equal(result.calls.length, 1)
+    })
+  }
+  if (downstream === 'openai-responses') {
+    test(`empty item_reference-only input still rejects with 400 | ${downstream} -> ${upstream}`, () => expectField400(downstream, upstream, (body) => {
+      body.input = [{ type: 'item_reference', id: 'msg_server_only' }]
+    }, 'messages'))
   }
   const tokenField = downstream === 'gemini' ? 'generationConfig.maxOutputTokens' : downstream === 'anthropic' ? 'max_tokens' : downstream === 'openai-chat' ? 'max_tokens' : 'max_output_tokens'
   for (const value of [0, -1, 1.5, '37']) {
@@ -754,14 +764,14 @@ for (const downstream of ['anthropic', 'gemini']) for (const upstream of PROTOCO
 for (const downstream of ['anthropic', 'openai-chat', 'gemini']) {
   const field = downstream === 'anthropic' ? 'stop_sequences' : downstream === 'openai-chat' ? 'stop' : 'generationConfig.stopSequences'
   for (const upstream of PROTOCOLS.filter((protocol) => protocol !== downstream)) {
-    test(`stop-sequence capability boundary | ${downstream} -> ${upstream}`, async () => {
+    test(`stop-sequence preserved or safely omitted for Responses | ${downstream} -> ${upstream}`, async () => {
       const mutate = (body) => { if (downstream === 'gemini') body.generationConfig = { stopSequences: ['END', 'STOP'] }; else body[field] = ['END', 'STOP'] }
-      if (upstream === 'openai-responses') return expectField400(downstream, upstream, mutate, field)
       const body = simpleBody(downstream); mutate(body)
       const result = await f.send(downstream, upstream, body, (_call, res) => json(res, fullResponse(upstream)))
       assert.equal(result.status, 200)
       const wire = JSON.parse(result.calls[0].body)
-      assert.deepEqual(upstream === 'anthropic' ? wire.stop_sequences : upstream === 'openai-chat' ? wire.stop : wire.generationConfig.stopSequences, ['END', 'STOP'])
+      if (upstream === 'openai-responses') assert.equal(wire.stop, undefined)
+      else assert.deepEqual(upstream === 'anthropic' ? wire.stop_sequences : upstream === 'openai-chat' ? wire.stop : wire.generationConfig.stopSequences, ['END', 'STOP'])
     })
   }
 }
@@ -994,7 +1004,12 @@ for (const upstream of PROTOCOLS.filter((protocol) => protocol !== 'gemini')) {
     const schema = upstream === 'anthropic' ? wire.tools[0].input_schema : upstream === 'openai-chat' ? wire.tools[0].function.parameters : wire.tools[0].parameters
     assert.deepEqual(schema, { type: 'object', properties: { city: { anyOf: [{ type: 'string', minLength: 1 }, { type: 'null' }] }, tags: { type: 'array', items: { type: 'string' }, maxItems: 3 } }, required: ['city'] })
   })
-  test(`Gemini retrievalConfig rejects without functionCallingConfig | ${upstream}`, () => expectField400('gemini', upstream, (body) => { body.toolConfig = { retrievalConfig: { latLng: { latitude: 1, longitude: 2 } } } }, 'toolConfig.retrievalConfig'))
+  test(`Gemini advisory retrievalConfig degrades cleanly without functionCallingConfig | ${upstream}`, async () => {
+    const body = simpleBody('gemini')
+    body.toolConfig = { retrievalConfig: { latLng: { latitude: 1, longitude: 2 } } }
+    const result = await f.send('gemini', upstream, body, (_call, res) => json(res, fullResponse(upstream)))
+    assert.equal(result.status, 200)
+  })
   test(`Gemini image tool result converts across all targets | ${upstream}`, async () => {
     const body = requestBody('gemini')
     body.contents.at(-1).parts[0].functionResponse.parts = [{ inlineData: { mimeType: 'image/png', data: IMAGE } }]

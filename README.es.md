@@ -9,8 +9,8 @@
 Mantén tus claves API reales fuera del código y archivos `.env`, equilibra cuotas entre múltiples plataformas con conmutación automática ante fallos y alterna sin fricciones entre OpenAI Chat, OpenAI Responses, Anthropic Messages y Google Gemini desde `127.0.0.1`.
 
 <p>
-  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview">
-    <img src="https://img.shields.io/badge/release-v1.2.0--preview-7c3aed?style=for-the-badge" alt="Versión v1.2.0-preview" />
+  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0">
+    <img src="https://img.shields.io/badge/release-v1.2.0-7c3aed?style=for-the-badge" alt="Versión v1.2.0" />
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0ea5e9?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Electron-45-47848f?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 45" />
@@ -35,7 +35,7 @@ Mantén tus claves API reales fuera del código y archivos `.env`, equilibra cuo
   <a href="#enrutamiento-inteligente-y-control-de-contexto">Enrutamiento y Contexto</a> ·
   <a href="#experiencia-de-escritorio-claro-y-oscuro">Interfaz</a> ·
   <a href="#inicio-rápido">Inicio rápido</a> ·
-  <a href="#novedades-en-v120-preview">v1.2.0-preview</a>
+  <a href="#novedades-en-v120">v1.2.0</a>
 </p>
 
 </div>
@@ -71,8 +71,8 @@ Keyhide separa los protocolos entrantes en cuatro rutas locales dedicadas para q
 
 | Protocolo de cliente | Base URL del SDK | Ruta completa del endpoint | Clientes recomendados |
 | :--- | :--- | :--- | :--- |
-| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat/v1` | `/chat/v1/chat/completions` | SDKs estándar de OpenAI, NextChat, Open WebUI |
-| **OpenAI Responses** | `http://127.0.0.1:7860/responses/v1` | `/responses/v1/responses` | Codex CLI, SDKs Responses *(CC Switch: modo Full URL)* |
+| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat` | `/chat/v1/chat/completions` | SDKs estándar de OpenAI, NextChat, Open WebUI, CC Switch |
+| **OpenAI Responses** | `http://127.0.0.1:7860/responses` | `/responses/v1/responses` | Codex CLI, SDKs Responses, CC Switch |
 | **Anthropic Messages** | `http://127.0.0.1:7860/claude` | `/claude/v1/messages` | Claude Code, SDKs de Anthropic Python/TS |
 | **Gemini Native** | `http://127.0.0.1:7860/gemini` | `/gemini/v1beta/models/{model}:generateContent` | Google GenAI SDK, clientes REST Gemini *(streaming vía `:streamGenerateContent?alt=sse`)* |
 
@@ -146,19 +146,19 @@ Keyhide ofrece una consola Electron con temas claro, oscuro y automático del si
 
 ### 1. Descargar compilación binaria (Windows x64)
 
-Descarga la última versión preliminar desde [GitHub Releases (`v1.2.0-preview`)](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview):
+Descarga la última versión preliminar desde [GitHub Releases (`v1.2.0`)](https://github.com/relliex/Keyhide/releases/tag/v1.2.0):
 
 | Paquete | Archivo | Tamaño | Recomendado para |
 | :--- | :--- | :--- | :--- |
-| **Instalador** | [`Keyhide-Setup-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Setup-1.2.0-preview.exe) | 118 MB | Instalación estándar en Windows con accesos directos |
-| **Portátil** | [`Keyhide-Portable-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Portable-1.2.0-preview.exe) | 153 MB | Ejecución directa sin instalar |
+| **Instalador** | [`Keyhide-Setup-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Setup-1.2.0.exe) | 118 MB | Instalación estándar en Windows con accesos directos |
+| **Portátil** | [`Keyhide-Portable-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Portable-1.2.0.exe) | 153 MB | Ejecución directa sin instalar |
 
 <details>
-<summary><strong>Sumas de verificación SHA-256 (v1.2.0-preview)</strong></summary>
+<summary><strong>Sumas de verificación SHA-256 (v1.2.0)</strong></summary>
 
 ```text
-5f05d33cfca2a75f3738d096dfef34a76fc066c881bcbc3c61df5587b694824a  Keyhide-Setup-1.2.0-preview.exe
-e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portable-1.2.0-preview.exe
+3df7f3d4e4db8506c9168057c8cc652c37cadc2e80888e750be9510b5be18f84  Keyhide-Setup-1.2.0.exe
+da81920c997e559149f0ce3c246df2193fd443be4143db5f65738c379d7d5496  Keyhide-Portable-1.2.0.exe
 ```
 
 </details>
@@ -179,7 +179,7 @@ e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portab
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:7860/chat/v1",
+    base_url="http://127.0.0.1:7860/chat",
     api_key="sk-keyhide-your-local-access-key",
 )
 
@@ -257,14 +257,14 @@ npm run build:win
 
 ---
 
-## Novedades en v1.2.0-preview
+## Novedades en v1.2.0
 
-- **IR unificada de 4 protocolos y passthrough nativo**: Entradas separadas `/chat/v1`, `/responses/v1`, `/claude` y `/gemini`, reescritura por bytes UTF-8, traducción bidireccional de herramientas y razonamiento, conservación de `thoughtSignature`, streaming sintético y keepalives SSE.
+- **IR unificada de 4 protocolos y passthrough nativo**: Entradas separadas `/chat`, `/responses`, `/claude` y `/gemini`, reescritura por bytes UTF-8, traducción bidireccional de herramientas y razonamiento, conservación de `thoughtSignature`, streaming sintético y keepalives SSE.
 - **Enrutamiento avanzado y aislamiento de claves**: Modos `auto` / `by-model` / `by-path`, precedencia del propietario de alias, manejo de `[1m]` y políticas `cooldown` / `ignore` / `disable` que evitan penalizar claves ante errores `400`.
 - **Control de contexto y perfiles Claude Code**: Límites `maxContextTokens`, cálculo conservador entre candidatos y generador JSON / PowerShell para Claude Code.
 - **UI modernizada y rendimiento**: Temas claro/oscuro/sistema sincronizados sin parpadeo, atajos `Ctrl+K` y `Alt+1..6`, carga diferida de Fastify, seguimiento incremental de uso SSE comprimido y escrituras agrupadas.
 
-Consulta las notas completas en [GitHub Releases — v1.2.0-preview](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview).
+Consulta las notas completas en [GitHub Releases — v1.2.0](https://github.com/relliex/Keyhide/releases/tag/v1.2.0).
 
 ---
 

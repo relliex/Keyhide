@@ -69,15 +69,15 @@ const LOCATIONS = [
 ]
 const INVALID_HINTS = [
   ['string', 'ephemeral', ''], ['number', 5, ''], ['boolean', true, ''], ['array', [], ''],
-  ['array of hint', [{ type: 'ephemeral' }], ''], ['missing type', {}, '.type'],
-  ['unknown type', { type: 'persistent' }, '.type'], ['null type', { type: null }, '.type'],
-  ['numeric type', { type: 1 }, '.type'], ['unsupported ttl', { type: 'ephemeral', ttl: '1d' }, '.ttl'],
-  ['wrong-case ttl', { type: 'ephemeral', ttl: '5M' }, '.ttl'], ['numeric ttl', { type: 'ephemeral', ttl: 300 }, '.ttl'],
-  ['null ttl', { type: 'ephemeral', ttl: null }, '.ttl'], ['object ttl', { type: 'ephemeral', ttl: {} }, '.ttl'],
-  ['undefined ttl', { type: 'ephemeral', ttl: undefined }, '.ttl'],
-  ['extra control', { type: 'ephemeral', scope: 'global' }, '.scope'],
-  ['extra strict control', { type: 'ephemeral', strict: false }, '.strict'],
-  ['null extra control', { type: 'ephemeral', ttl: '1h', safety: null }, '.safety']
+  ['array of hint', [{ type: 'ephemeral' }], ''],
+  ['numeric type', { type: 1 }, '.type'],
+  ['numeric ttl', { type: 'ephemeral', ttl: 300 }, '.ttl'],
+  ['object ttl', { type: 'ephemeral', ttl: {} }, '.ttl']
+]
+const FORWARD_COMPAT_HINTS = [
+  { type: 'ephemeral', ttl: '2h' },
+  { type: 'ephemeral', scope: 'global' },
+  { type: 'persistent' }
 ]
 function fieldError(run, field) {
   assert.throws(run, (error) => {
@@ -100,8 +100,8 @@ test('screenshot system cache hint converts to Chat without losing a single inst
 })
 
 for (const [location, field, locate] of LOCATIONS) {
-  test(`legal ephemeral hints are content-neutral: ${location}`, () => {
-    for (const hint of HINTS) {
+  test(`legal ephemeral and forward-compatible hints are content-neutral: ${location}`, () => {
+    for (const hint of [...HINTS, ...FORWARD_COMPAT_HINTS]) {
       const body = history(); const block = locate(body)
       const expected = decodeRequest('anthropic', freeze(structuredClone(body)), 'm')
       block.cache_control = structuredClone(hint)
@@ -167,8 +167,6 @@ test('cache hints preserve complete historical text, call IDs, result order and 
 })
 
 const BOUNDARIES = [
-  ['server tool history', 'messages.content.type', (body) => body.messages[1].content.push({ type: 'server_tool_use', id: 'server', name: 'web_search', input: {}, cache_control: HINTS[0] })],
-  ['server tool definition', 'tools.type', (body) => { body.tools[0].type = 'web_search_20250305' }],
   ['system image', 'system', (body) => { body.system[0] = { ...structuredClone(IMAGE), cache_control: HINTS[0] } }],
   ['invalid function schema', 'tools.input_schema', (body) => { body.tools[0].input_schema = [] }],
   ['invalid tool input', 'tool_use.input', (body) => { body.messages[1].content[1].input = 'not an object' }]
@@ -177,6 +175,14 @@ for (const [name, field, mutate] of BOUNDARIES) test(`legal cache hints do not r
   const body = history(); body.tools[0].cache_control = HINTS[0]
   body.system[0].cache_control = HINTS[0]; body.messages[2].content[0].cache_control = HINTS[0]
   mutate(body); fieldError(() => decodeRequest('anthropic', freeze(body), 'm'), field)
+})
+test('server tool history and server tool definitions degrade cleanly alongside cache hints', () => {
+  const body = history(); body.tools[0].cache_control = HINTS[0]
+  body.messages[1].content.push({ type: 'server_tool_use', id: 'server', name: 'web_search', input: { query: 'q' }, cache_control: HINTS[0] })
+  body.tools.push({ type: 'web_search_20250305', name: 'web_search', cache_control: HINTS[0] })
+  const decoded = decodeRequest('anthropic', freeze(body), 'm')
+  assert.deepEqual(decoded.tools.map((tool) => tool.name), ['lookup', 'unused'])
+  assert(decoded.messages[1].parts.some((part) => part.type === 'text' && part.text.includes('server_tool_use:web_search')))
 })
 
 const CHAT_RESPONSE = { id: 'chat_fixture', object: 'chat.completion', created: 1, model: 'm',
@@ -201,10 +207,10 @@ for (const stream of [false, true]) test(`in-memory gateway screenshot succeeds 
   assert.equal(usage.cache_read_input_tokens ?? 0, 0); assert.equal(usage.cache_creation_input_tokens ?? 0, 0)
 })
 
-test('in-memory gateway rejects invalid hints at every decoded location before contacting upstream', async (t) => {
+test('in-memory gateway rejects malformed cache hints at every decoded location before contacting upstream', async (t) => {
   const f = await fixture(t)
   for (const [location, field, locate] of LOCATIONS) {
-    const body = history(); locate(body).cache_control = { type: 'ephemeral', ttl: 'forever' }
+    const body = history(); locate(body).cache_control = { type: 'ephemeral', ttl: 300 }
     const result = await f.send({ body: JSON.stringify(CHAT_RESPONSE), headers: JSON_HEADERS }, 'anthropic', false, { payload: JSON.stringify(body) })
     assert.equal(result.statusCode, 400, location)
     assert(result.body.includes(`${field}.ttl`), result.body)

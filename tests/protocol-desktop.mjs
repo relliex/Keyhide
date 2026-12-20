@@ -316,7 +316,7 @@ try {
     assert.equal(await connection.locator('.sdk-address-row').count(), 0, 'Dashboard uses one selected address, not four full connection rows')
     const host = initial.proxy.host === '0.0.0.0' ? '127.0.0.1' : initial.proxy.host === '::' ? '::1' : initial.proxy.host
     const base = `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${initial.proxy.port}`
-    for (const [label, suffix] of [['Chat Completions', '/chat/v1'], ['Responses', '/responses/v1'], ['Messages', '/claude'], ['Gemini Native', '/gemini']]) {
+    for (const [label, suffix] of [['Chat Completions', '/chat'], ['Responses', '/responses'], ['Messages', '/claude'], ['Gemini Native', '/gemini']]) {
       await connection.getByRole('radio', { name: label, exact: true }).check()
       assert.equal(await connection.locator('input[type="radio"]:checked').count(), 1)
       assert.equal(await connection.locator('.connection-address-value code').count(), 1)
@@ -752,8 +752,8 @@ try {
     await connection.waitFor({ state: 'visible' })
     assert.equal(await connection.locator('.sdk-address-row').count(), 4, 'The Proxy page retains all four default SDK connection rows')
     assert.equal(await connection.locator('.connection-address-value').count(), 0, 'Compact dashboard connection layout must not replace Proxy connection details')
-    for (const suffix of ['/chat/v1', '/responses/v1', '/claude', '/gemini']) assert.equal(await page.getByText(`http://127.0.0.1:${proxyPort}${suffix}`, { exact: true }).count(), 1)
-    await page.getByText('下游接口与上游接口可不同。Keyhide 转换公共能力；供应商专属功能请使用同协议原生入口，不支持的关键参数会明确报错。', { exact: true }).waitFor()
+    for (const suffix of ['/chat', '/responses', '/claude', '/gemini']) assert.equal(await connection.getByText(`http://127.0.0.1:${proxyPort}${suffix}`, { exact: true }).count(), 1)
+    await page.getByText('四个输出模式各自对应独立地址（/chat、/responses、/claude、/gemini）', { exact: false }).waitFor()
     await screenshot('four-downstream-addresses')
     const originalWindow = (await assertNativeWindow(application, page)).native
     const originalContent = originalWindow.content
@@ -795,8 +795,8 @@ try {
     const examples = await openDisclosure('request-example-details')
     const before = upstreamRequests.length, key = (await data()).proxy.maskedApiKey
     for (const [id, label, suffix, path, field, auth] of [
-      ['openai-chat', 'Chat Completions', '/chat/v1', '/chat/v1/chat/completions', 'messages', 'Authorization: Bearer'],
-      ['openai-responses', 'Responses', '/responses/v1', '/responses/v1/responses', 'input', 'Authorization: Bearer'],
+      ['openai-chat', 'Chat Completions', '/chat', '/chat/v1/chat/completions', 'messages', 'Authorization: Bearer'],
+      ['openai-responses', 'Responses', '/responses', '/responses/v1/responses', 'input', 'Authorization: Bearer'],
       ['anthropic', 'Messages', '/claude', '/claude/v1/messages', 'messages', 'x-api-key:'],
       ['gemini', 'Gemini Native', '/gemini', `/gemini/v1beta/models/${encodeURIComponent(model)}:generateContent`, 'contents', 'x-goog-api-key:']
     ]) {
@@ -818,12 +818,7 @@ try {
       }
       if (id === 'gemini') assert.equal(snippet.includes('"model"'), false)
       await assertClipboardCopy(connection, `复制 ${label} SDK 地址`, `http://127.0.0.1:${proxyPort}${suffix}`)
-      if (id === 'openai-responses') {
-        const warning = connection.getByRole('note')
-        await warning.getByText('Responses 必须调用', { exact: false }).waitFor()
-        assert((await warning.innerText()).includes('完整 URL 模式'))
-        await assertClipboardCopy(connection, '复制 Responses 完整端点', `http://127.0.0.1:${proxyPort}${path}`)
-      } else assert.equal(await connection.getByRole('button', { name: '复制 Responses 完整端点', exact: true }).count(), 0)
+      assert.equal(await connection.getByRole('button', { name: '复制 Responses 完整端点', exact: true }).count(), 0)
     }
     await page.getByRole('tab', { name: '调用示例与指引', exact: true }).click()
     await examples.getByLabel('示例请求格式', { exact: true }).selectOption('openai-responses')

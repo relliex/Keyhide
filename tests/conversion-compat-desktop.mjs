@@ -154,9 +154,11 @@ try {
   await page.getByRole('heading', { name: '请求日志', exact: true }).waitFor()
   const image = join(artifacts, 'successful-conversion-logs.png')
   await captureNativeWindow(application, page, image); screenshots.push(image)
-  await check('Malformed cache hints remain local 400 without upstream calls', async () => {
+  await check('Forward-compatible string cache TTL degrades cleanly while malformed cache hints remain local 400 without upstream calls', async () => {
+    const ok = await send('/claude/v1/messages', { ...anthropic, system: [{ type: 'text', text: 'Keep these instructions exactly.', cache_control: { type: 'ephemeral', ttl: '30m' } }] })
+    assert.equal(ok.status, 200)
     const count = calls.length
-    const response = await send('/claude/v1/messages', { ...anthropic, system: [{ type: 'text', text: 'Keep these instructions exactly.', cache_control: { type: 'ephemeral', ttl: '30m' } }] })
+    const response = await send('/claude/v1/messages', { ...anthropic, system: [{ type: 'text', text: 'Keep these instructions exactly.', cache_control: { type: 'ephemeral', ttl: 300 } }] })
     assert.equal(response.status, 400); assert.equal(calls.length, count)
     assert(response.text.includes('cache_control'))
   })

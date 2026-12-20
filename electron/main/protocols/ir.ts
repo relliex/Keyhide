@@ -131,10 +131,13 @@ export function sanitizeResponseItemId(prefix: 'msg' | 'fc', rawId: string, suff
   return `${head}${tail}`.slice(0, 64)
 }
 
+export interface ToolNameRef { name: string; namespace?: string }
+
 export interface ToolNameMapper {
   readonly active: boolean
-  toWire(name: string): string
+  toWire(name: string, namespace?: string): string
   fromWire(name: string): string
+  fromWireDetail(name: string): ToolNameRef
 }
 
 function isValidToolName(name: string, protocol: ApiProtocol): boolean {
@@ -144,45 +147,67 @@ function isValidToolName(name: string, protocol: ApiProtocol): boolean {
   return /^[a-zA-Z0-9_-]{1,64}$/.test(name)
 }
 
-export function createToolNameMapper(protocol: ApiProtocol, names: Iterable<string>): ToolNameMapper {
+export function createToolNameMapper(protocol: ApiProtocol, names: Iterable<string | ToolNameRef>): ToolNameMapper {
   const max = protocol === 'anthropic' ? 128 : 64
   const forward = new Map<string, string>()
-  const reverse = new Map<string, string>()
+  const reverse = new Map<string, ToolNameRef>()
   const used = new Set<string>()
   let active = false
-  const register = (original: string): string => {
-    const mapped = forward.get(original)
+  const keyOf = (name: string, namespace?: string): string => namespace ? `${namespace}\0${name}` : name
+  const register = (original: string, namespace?: string): string => {
+    const key = keyOf(original, namespace)
+    const mapped = forward.get(key)
     if (mapped !== undefined) return mapped
-    if (isValidToolName(original, protocol) && !used.has(original)) {
-      forward.set(original, original)
-      reverse.set(original, original)
-      used.add(original)
-      return original
+    if (!namespace) {
+      if (isValidToolName(original, protocol) && !used.has(original)) {
+        forward.set(key, original)
+        reverse.set(original, { name: original })
+        used.add(original)
+        return original
+      }
+    } else if (protocol === 'openai-responses') {
+      if (isValidToolName(original, protocol) && !used.has(key)) {
+        forward.set(key, original)
+        reverse.set(original, { name: original, namespace })
+        used.add(key)
+        return original
+      }
     }
     active = true
+    const rawCombined = namespace && protocol !== 'openai-responses' ? `${namespace}__${original}` : original
+    if (namespace && protocol !== 'openai-responses' && isValidToolName(rawCombined, protocol) && !used.has(rawCombined)) {
+      forward.set(key, rawCombined)
+      reverse.set(rawCombined, { name: original, namespace })
+      used.add(rawCombined)
+      return rawCombined
+    }
     let cleaned = protocol === 'gemini'
-      ? original.replace(/[^a-zA-Z0-9_.:-]/g, '_')
-      : original.replace(/[^a-zA-Z0-9_-]/g, '_')
+      ? rawCombined.replace(/[^a-zA-Z0-9_.:-]/g, '_')
+      : rawCombined.replace(/[^a-zA-Z0-9_-]/g, '_')
     if (protocol === 'gemini' && !/^[a-zA-Z_]/.test(cleaned)) cleaned = `t_${cleaned}`
     if (!cleaned) cleaned = 'tool'
     const makeCandidate = (salt: number): string => {
-      const digest = shortDigest(salt ? `${original}#${salt}` : original, 10)
+      const digest = shortDigest(salt ? `${key}#${salt}` : key, 10)
       const suffix = `_${digest}`
       return `${cleaned.slice(0, Math.max(1, max - suffix.length))}${suffix}`
     }
     let salt = 0
     let candidate = makeCandidate(0)
     while (used.has(candidate)) candidate = makeCandidate(++salt)
-    forward.set(original, candidate)
-    reverse.set(candidate, original)
+    forward.set(key, candidate)
+    reverse.set(candidate, namespace ? { name: original, namespace } : { name: original })
     used.add(candidate)
     return candidate
   }
-  for (const name of names) if (name) register(name)
+  for (const entry of names) {
+    if (typeof entry === 'string') { if (entry) register(entry) }
+    else if (entry.name) register(entry.name, entry.namespace)
+  }
   return {
     get active() { return active },
-    toWire(name: string): string { return name ? register(name) : name },
-    fromWire(name: string): string { return reverse.get(name) ?? name }
+    toWire(name: string, namespace?: string): string { return name ? register(name, namespace) : name },
+    fromWire(name: string): string { return reverse.get(name)?.name ?? name },
+    fromWireDetail(name: string): ToolNameRef { return reverse.get(name) ?? { name } }
   }
 }
 
@@ -217,16 +242,18 @@ export type StopReason = 'stop' | 'length' | 'tool_calls' | 'stop_sequence' | 'c
 
 export interface IRTextPart { type: 'text'; text: string }
 export interface IRImagePart { type: 'image'; mediaType: string; data: string; detail?: 'low' | 'high' }
-export interface IRToolCallPart { type: 'tool_call'; id: string; name: string; arguments: string }
+export interface IRImageUrlPart { type: 'image_url'; url: string; mediaType?: string; detail?: 'low' | 'high' }
+export interface IRFilePart { type: 'file'; mediaType: string; data?: string; text?: string; url?: string; filename?: string }
+export interface IRToolCallPart { type: 'tool_call'; id: string; name: string; namespace?: string; arguments: string }
 export interface IRToolResultPart { type: 'tool_result'; toolCallId: string; name?: string; content: IRContent[]; isError?: boolean }
-export type IRContent = IRTextPart | IRImagePart
+export type IRContent = IRTextPart | IRImagePart | IRImageUrlPart | IRFilePart
 export type IRPart = IRContent | IRToolCallPart | IRToolResultPart
 
 export type IRRole = 'user' | 'assistant'
 export interface IRMessage { role: IRRole; parts: IRPart[] }
 
-export interface IRTool { name: string; description: string; parameters: Record<string, unknown>; strict?: boolean }
-export type IRToolChoice = 'auto' | 'none' | 'required' | { name: string }
+export interface IRTool { name: string; namespace?: string; description: string; parameters: Record<string, unknown>; strict?: boolean }
+export type IRToolChoice = 'auto' | 'none' | 'required' | { name: string; namespace?: string }
 
 export interface IRResponseFormat {
   type: 'text' | 'json_object' | 'json_schema'
@@ -282,7 +309,7 @@ export type IRStreamEvent =
   | { type: 'text_start'; index: number }
   | { type: 'text_delta'; index: number; text: string }
   | { type: 'text_end'; index: number }
-  | { type: 'tool_start'; index: number; id: string; name: string }
+  | { type: 'tool_start'; index: number; id: string; name: string; namespace?: string }
   | { type: 'tool_args_delta'; index: number; delta: string }
   | { type: 'tool_end'; index: number }
   | { type: 'finish'; stopReason: StopReason; usage: IRUsage }
@@ -325,13 +352,30 @@ export function textOf(parts: IRPart[]): string {
 }
 
 export function hasImages(parts: IRPart[]): boolean {
-  return parts.some((part) => part.type === 'image' || (part.type === 'tool_result' && part.content.some((item) => item.type === 'image')))
+  return parts.some((part) => part.type === 'image' || part.type === 'image_url' || (part.type === 'tool_result' && part.content.some((item) => item.type === 'image' || item.type === 'image_url')))
+}
+
+export function isHttpUrl(url: string): boolean {
+  return /^https?:\/\/\S+$/i.test(url.trim())
+}
+
+export function inferMediaTypeFromUrl(url: string, fallback = 'image/png'): string {
+  const clean = url.split(/[?#]/, 1)[0].toLowerCase()
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg'
+  if (clean.endsWith('.webp')) return 'image/webp'
+  if (clean.endsWith('.gif')) return 'image/gif'
+  if (clean.endsWith('.png')) return 'image/png'
+  if (clean.endsWith('.pdf')) return 'application/pdf'
+  if (clean.endsWith('.txt') || clean.endsWith('.md')) return 'text/plain'
+  if (clean.endsWith('.mp3')) return 'audio/mpeg'
+  if (clean.endsWith('.wav')) return 'audio/wav'
+  return fallback
 }
 
 export function parseDataUrl(url: string, field: string): { mediaType: string; data: string } {
-  const match = /^data:([^;,]+);base64,(.*)$/s.exec(url)
-  if (!match) throw new ProtocolConversionError(field, '只支持 base64 data URL 图片；不会自动下载外部图片')
-  return { mediaType: match[1], data: match[2] }
+  const match = /^data:([^;,]+)(?:;[^;,]*)*;base64,(.*)$/si.exec(url)
+  if (!match) throw new ProtocolConversionError(field, '只支持 base64 data URL 或 http(s) 图片地址')
+  return { mediaType: match[1].trim(), data: match[2] }
 }
 
 export function parseJsonObject(value: string, field: string): Record<string, unknown> {

@@ -143,8 +143,8 @@ try {
     const host = proxy.host === '0.0.0.0' ? '127.0.0.1' : proxy.host === '::' ? '::1' : proxy.host
     const base = `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${proxy.port}`
     for (const [label, suffix, endpoint] of [
-      ['Chat Completions', '/chat/v1', '/chat/v1/chat/completions'],
-      ['Responses', '/responses/v1', '/responses/v1/responses'],
+      ['Chat Completions', '/chat', '/chat/v1/chat/completions'],
+      ['Responses', '/responses', '/responses/v1/responses'],
       ['Messages', '/claude', '/claude/v1/messages'],
       ['Gemini Native', '/gemini', '/gemini/v1beta/models/{model}:generateContent']
     ]) {
@@ -156,13 +156,7 @@ try {
       assert.equal(await connection.locator('.sdk-endpoint-hint code').innerText(), endpoint)
       assert.equal(await connection.locator('.connection-address-value code').innerText(), `${base}${suffix}`)
       await assertClipboardCopy(connection, `复制 ${label} SDK 地址`, `${base}${suffix}`)
-      if (label === 'Responses') {
-        const note = connection.getByRole('note')
-        await note.getByText('CC Switch：选择', { exact: false }).waitFor()
-        await note.getByText('Responses API', { exact: true }).waitFor()
-        assert((await note.innerText()).includes('完整 URL 模式'))
-        await assertClipboardCopy(connection, '复制 Responses 完整端点', `${base}${endpoint}`)
-      } else assert.equal(await connection.getByRole('button', { name: '复制 Responses 完整端点', exact: true }).count(), 0)
+      assert.equal(await connection.getByRole('button', { name: '复制 Responses 完整端点', exact: true }).count(), 0)
     }
     const key = connection.locator('.credential-row code')
     assert.match(await key.innerText(), /^•+$/u)
@@ -367,14 +361,14 @@ try {
     assert.deepEqual((await savedData()).proxy, baseline)
     await page.getByRole('button', { name: '撤销修改', exact: true }).click()
   })
-  await check('Proxy page exposes four independent SDK entry addresses and CC Switch guidance', async () => {
+  await check('Proxy page exposes four unified independent SDK entry addresses and compatibility guidance', async () => {
     await page.getByRole('tab', { name: '应用接入', exact: true }).click()
     const base = `http://127.0.0.1:${proxyPort}`
     const connection = page.getByRole('region', { name: '本地客户端接入信息', exact: true })
     await connection.waitFor({ state: 'visible' })
     assert.equal(await connection.locator('.sdk-address-row').count(), 4, 'Proxy retains all four SDK rows instead of the compact Dashboard picker')
-    assert.equal(await connection.getByText(`${base}/chat/v1`, { exact: true }).count(), 1)
-    assert.equal(await connection.getByText(`${base}/responses/v1`, { exact: true }).count(), 1)
+    assert.equal(await connection.getByText(`${base}/chat`, { exact: true }).count(), 1)
+    assert.equal(await connection.getByText(`${base}/responses`, { exact: true }).count(), 1)
     assert.equal(await connection.getByText(`${base}/claude`, { exact: true }).count(), 1)
     assert.equal(await connection.getByText(`${base}/gemini`, { exact: true }).count(), 1)
     await page.getByRole('tab', { name: '调用示例与指引', exact: true }).click()
@@ -384,9 +378,9 @@ try {
     await context.locator('summary').click()
     const compatibility = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: '客户端兼容性与旧版地址' }) })
     if (await compatibility.getAttribute('open') === null) await compatibility.locator('summary').click()
-    await page.getByText('CC Switch：OpenAI Responses 供应商', { exact: false }).waitFor()
+    await page.getByText('无需开启完整 URL 模式', { exact: false }).waitFor()
     await page.getByRole('tab', { name: '应用接入', exact: true }).click()
-    for (const [label, suffix] of [['Chat Completions', '/chat/v1'], ['Responses', '/responses/v1'], ['Messages', '/claude'], ['Gemini Native', '/gemini']]) {
+    for (const [label, suffix] of [['Chat Completions', '/chat'], ['Responses', '/responses'], ['Messages', '/claude'], ['Gemini Native', '/gemini']]) {
       await assertClipboardCopy(connection, `复制 ${label} SDK 地址`, `${base}${suffix}`)
     }
     const key = (await savedData()).proxy.maskedApiKey
@@ -421,8 +415,7 @@ try {
       if (id === 'openai-responses') {
         assert.equal(snippet.includes('/chat/completions'), false)
         assert.equal(snippet.includes('"messages"'), false)
-        await connection.getByRole('note').getByText('Responses 必须调用', { exact: false }).waitFor()
-        await assertClipboardCopy(connection, '复制 Responses 完整端点', `http://127.0.0.1:${proxyPort}${endpoint}`)
+        assert.equal(await connection.getByRole('button', { name: '复制 Responses 完整端点', exact: true }).count(), 0)
       }
       if (id === 'anthropic') assert(snippet.includes('anthropic-version: 2023-06-01'))
       if (id === 'gemini') assert.equal(snippet.includes('"model"'), false)

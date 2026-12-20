@@ -9,8 +9,8 @@
 Keep upstream API keys off your workspace, balance quota across multiple platforms and keys with automatic failover, and switch seamlessly across OpenAI Chat, OpenAI Responses, Anthropic Messages, and Google Gemini from `127.0.0.1`.
 
 <p>
-  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview">
-    <img src="https://img.shields.io/badge/release-v1.2.0--preview-7c3aed?style=for-the-badge" alt="Release v1.2.0-preview" />
+  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0">
+    <img src="https://img.shields.io/badge/release-v1.2.0-7c3aed?style=for-the-badge" alt="Release v1.2.0" />
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0ea5e9?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Electron-45-47848f?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 45" />
@@ -35,7 +35,7 @@ Keep upstream API keys off your workspace, balance quota across multiple platfor
   <a href="#smart-routing-failover--context-control">Routing & Context</a> ·
   <a href="#desktop-experience-light--dark">UI Showcase</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#whats-new-in-v120-preview">v1.2.0-preview</a>
+  <a href="#whats-new-in-v120">v1.2.0</a>
 </p>
 
 </div>
@@ -71,8 +71,8 @@ Keyhide separates downstream protocols into four dedicated local endpoints so SD
 
 | Client Protocol | SDK Base URL | Full Endpoint Path | Best-Fit Clients |
 | :--- | :--- | :--- | :--- |
-| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat/v1` | `/chat/v1/chat/completions` | Standard OpenAI SDKs, NextChat, Open WebUI |
-| **OpenAI Responses** | `http://127.0.0.1:7860/responses/v1` | `/responses/v1/responses` | Codex CLI, modern Responses SDKs *(CC Switch: Full URL mode)* |
+| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat` | `/chat/v1/chat/completions` | Standard OpenAI SDKs, NextChat, Open WebUI, CC Switch |
+| **OpenAI Responses** | `http://127.0.0.1:7860/responses` | `/responses/v1/responses` | Codex CLI, modern Responses SDKs, CC Switch |
 | **Anthropic Messages** | `http://127.0.0.1:7860/claude` | `/claude/v1/messages` | Claude Code, Anthropic Python/TS SDKs |
 | **Gemini Native** | `http://127.0.0.1:7860/gemini` | `/gemini/v1beta/models/{model}:generateContent` | Google GenAI SDKs, Gemini REST clients *(SSE via `:streamGenerateContent?alt=sse`)* |
 
@@ -146,19 +146,19 @@ Keyhide ships as an Electron desktop console with system-adaptive, Light, and Da
 
 ### 1. Download Binary Release (Windows x64)
 
-Grab the latest pre-release build from [GitHub Releases (`v1.2.0-preview`)](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview):
+Grab the latest pre-release build from [GitHub Releases (`v1.2.0`)](https://github.com/relliex/Keyhide/releases/tag/v1.2.0):
 
 | Package | File Name | Size | Best For |
 | :--- | :--- | :--- | :--- |
-| **Installer** | [`Keyhide-Setup-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Setup-1.2.0-preview.exe) | 118 MB | Standard Windows installation with Start Menu shortcuts |
-| **Portable** | [`Keyhide-Portable-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Portable-1.2.0-preview.exe) | 153 MB | Run directly without installing |
+| **Installer** | [`Keyhide-Setup-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Setup-1.2.0.exe) | 118 MB | Standard Windows installation with Start Menu shortcuts |
+| **Portable** | [`Keyhide-Portable-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Portable-1.2.0.exe) | 153 MB | Run directly without installing |
 
 <details>
-<summary><strong>SHA-256 Checksums (v1.2.0-preview)</strong></summary>
+<summary><strong>SHA-256 Checksums (v1.2.0)</strong></summary>
 
 ```text
-5f05d33cfca2a75f3738d096dfef34a76fc066c881bcbc3c61df5587b694824a  Keyhide-Setup-1.2.0-preview.exe
-e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portable-1.2.0-preview.exe
+3df7f3d4e4db8506c9168057c8cc652c37cadc2e80888e750be9510b5be18f84  Keyhide-Setup-1.2.0.exe
+da81920c997e559149f0ce3c246df2193fd443be4143db5f65738c379d7d5496  Keyhide-Portable-1.2.0.exe
 ```
 
 </details>
@@ -179,7 +179,7 @@ e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portab
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:7860/chat/v1",
+    base_url="http://127.0.0.1:7860/chat",
     api_key="sk-keyhide-your-local-access-key",
 )
 
@@ -257,14 +257,14 @@ npm run build:win
 
 ---
 
-## What's New in v1.2.0-preview
+## What's New in v1.2.0
 
-- **4-Protocol Unified IR & Native Passthrough**: Dedicated `/chat/v1`, `/responses/v1`, `/claude`, and `/gemini` entry points with UTF-8 byte-span model retargeting, bidirectional tool/reasoning translation, `thoughtSignature` tracking, synthetic streaming, and SSE keepalives.
+- **4-Protocol Unified IR & Native Passthrough**: Dedicated `/chat`, `/responses`, `/claude`, and `/gemini` entry points with UTF-8 byte-span model retargeting, bidirectional tool/reasoning translation, `thoughtSignature` tracking, synthetic streaming, and SSE keepalives.
 - **Smart Routing & Key Isolation**: `auto` / `by-model` / `by-path` routing, alias owner precedence, `[1m]` suffix resolution, and per-platform `cooldown` / `ignore` / `disable` key error handling without penalizing keys for client `400` context errors.
 - **Context Control & Claude Code Profiles**: Per-model `maxContextTokens`, conservative candidate context reporting, and one-click Claude Code JSON / PowerShell profile generation.
 - **Modernized Desktop UI & Performance**: Light/Dark/System theme system with zero-flash preload sync, `Ctrl+K` / `Alt+1..6` shortcuts, lazy Fastify loading, compressed SSE usage parsing, and batched local storage writes.
 
-Read the complete release notes on [GitHub Releases — v1.2.0-preview](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview).
+Read the complete release notes on [GitHub Releases — v1.2.0](https://github.com/relliex/Keyhide/releases/tag/v1.2.0).
 
 ---
 

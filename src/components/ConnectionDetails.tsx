@@ -62,7 +62,6 @@ export function ConnectionDetails({ data, format, onFormatChange, model, models,
       <div className="connection-address"><div className="connection-field-heading"><h3>SDK 基础地址</h3><span>{selected.label}</span></div><div className="connection-address-value"><code>{url}{PROTOCOL_SDK_BASE_PATH[format]}</code><CopyButton text={`${url}${PROTOCOL_SDK_BASE_PATH[format]}`} label="复制地址" ariaLabel={`复制 ${selected.label} SDK 地址`} /></div></div>
       {keyField}{modelField}
     </div> : <p className="sdk-endpoint-hint">{selected.label} 实际请求端点：<code>{PROTOCOL_ENDPOINT_PATH[format]}</code></p>}
-    {format === 'openai-responses' && <div className={compact ? 'connection-responses-note' : 'mt-3 rounded-lg border border-warning/40 p-3 text-sm leading-relaxed'} role="note"><div><p>{compact ? <>CC Switch：选择 <strong>Responses API</strong>，完整 URL 模式填写下方端点。</> : <>Responses 必须调用 <code>/responses</code>，不是 <code>/chat/completions</code>。CC Switch 等客户端如默认追加 Chat 路径，请开启「完整 URL 模式」并填写下面的完整端点，同时选择 Responses API。</>}</p><div className="connection-full-endpoint"><code>{url}{PROTOCOL_ENDPOINT_PATH[format]}</code><CopyButton text={`${url}${PROTOCOL_ENDPOINT_PATH[format]}`} label="复制完整端点" ariaLabel="复制 Responses 完整端点" /></div></div></div>}
     {compact ? <div className="connection-footnote"><p className="sdk-endpoint-hint">实际请求端点：<code>{PROTOCOL_ENDPOINT_PATH[format]}</code></p><p>Key 仅供本地接入，请勿公开分享。</p></div> : <>{keyField}{modelField}</>}
   </section>
 }

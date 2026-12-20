@@ -190,15 +190,31 @@ export class UsageTracker {
   }
 }
 
+export interface RequestBodyShape {
+  hasMessages: boolean
+  hasInput: boolean
+  hasContents: boolean
+  hasPrompt: boolean
+}
+
 /** Metadata inspection never changes the bytes sent upstream. */
-export function requestMetadata(body: Buffer | null, contentType: string, requestUrl: string): { model: string; stream: boolean } {
+export function requestMetadata(body: Buffer | null, contentType: string, requestUrl: string): { model: string; stream: boolean; bodyShape?: RequestBodyShape } {
   let model = ''
   let stream = false
+  let bodyShape: RequestBodyShape | undefined
   if (body && /(?:json|^\s*$)/i.test(contentType) && body.length <= 50 * 1024 * 1024) {
     try {
       const parsed = JSON.parse(body.toString('utf8'))
-      model = typeof parsed?.model === 'string' ? parsed.model.slice(0, 512) : ''
-      stream = parsed?.stream === true
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        model = typeof parsed.model === 'string' ? parsed.model.slice(0, 512) : ''
+        stream = parsed.stream === true
+        bodyShape = {
+          hasMessages: Array.isArray(parsed.messages),
+          hasInput: parsed.input !== undefined && parsed.input !== null,
+          hasContents: Array.isArray(parsed.contents),
+          hasPrompt: parsed.prompt !== undefined && parsed.prompt !== null
+        }
+      }
     } catch { /* Upstream decides how to handle non-JSON or malformed JSON. */ }
   } else if (body && /multipart\/form-data/i.test(contentType)) {
     // Inspect only small text model fields, never reserialize uploaded files/binary payloads.
@@ -229,9 +245,9 @@ export function requestMetadata(body: Buffer | null, contentType: string, reques
       stream = gemini.stream
     } else if (!model) {
       model = (url.searchParams.get('model') || '').slice(0, 512)
-      const singleModel = /^\/v1\/models\/([^/]+)$/.exec(url.pathname)
+      const singleModel = /^\/v1\/models\/(.+)$/.exec(url.pathname)
       if (!model && singleModel) model = decodeURIComponent(singleModel[1]).slice(0, 512)
     }
   } catch { /* Bad paths are handled by routing, not metadata inspection. */ }
-  return { model, stream }
+  return { model, stream, ...(bodyShape ? { bodyShape } : {}) }
 }

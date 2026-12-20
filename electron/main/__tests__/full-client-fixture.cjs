@@ -687,17 +687,28 @@ async function runScenario({ send, upstream, client, name }) {
       if (upstream === 'openai-chat' && transport === 'sse') record.assertions.push('nullable-ID-type-name-arguments-continuations')
       if (upstream === 'openai-responses' && transport === 'sse') record.assertions.push('done-only-argument-suffix', 'out-of-order-output-item-done', 'final-output-consistency')
     } else if (/^(unsupported-history|unsupported-control|unsupported-server-tool|invalid-cache-hint|invalid-history-arguments)\//.test(name)) {
+      const strictlyInvalid = name.startsWith('invalid-history') || name.startsWith('invalid-cache')
       let body
       if (name.startsWith('invalid-history')) body = requestBody(client, stream, [{ text: TOOL_TEXT, calls: [{ ...LOOKUP_CALLS[0], args: [] }], results: [expectedResult(LOOKUP_CALLS[0])] }])
-      else if (name.startsWith('invalid-cache')) { body = requestBody(client, stream); body.system[0].cache_control.ttl = '2h' }
+      else if (name.startsWith('invalid-cache')) { body = requestBody(client, stream); body.system[0].cache_control.ttl = 123 }
       else if (name.startsWith('unsupported-server')) {
         body = requestBody(client, stream)
         body.messages.push({ role: 'assistant', content: [{ type: 'server_tool_use', id: 'srv_synthetic', name: 'web_search', input: { query: 'synthetic' } }] })
       } else body = unsupportedBody(client, name.startsWith('unsupported-control'), stream)
       const reply = wireReply(upstream, { transport, text: TEXT }), result = await issue(body, reply)
-      if (upstream === client) { assert.equal(result.calls.length, 1); assert.equal(result.status, 200); assertNative(result, reply, requestBytes(body), result.calls[0]); record.limitation = 'Native opaque semantics are preserved, not equivalently converted' }
-      else { assert.equal(result.calls.length, 0, 'Unsupported client semantics reached upstream'); assert.equal(result.status, 400, result.body.toString()); assert(result.body.toString().includes('error')); record.limitation = 'Explicitly unsupported cross-protocol semantics; rejected before upstream' }
-      record.assertions.push('no-silent-loss-or-native-raw-preservation')
+      if (upstream === client) {
+        assert.equal(result.calls.length, 1); assert.equal(result.status, 200); assertNative(result, reply, requestBytes(body), result.calls[0])
+        record.limitation = 'Native opaque semantics are preserved, not equivalently converted'
+      } else if (strictlyInvalid) {
+        assert.equal(result.calls.length, 0, 'Malformed client request reached upstream'); assert.equal(result.status, 400, result.body.toString()); assert(result.body.toString().includes('error'))
+        record.limitation = 'Malformed cross-protocol input; rejected before upstream'
+      } else {
+        assert.equal(result.calls.length, 1, 'Gracefully degraded cross-protocol request must reach upstream'); assert.equal(result.status, 200, result.body.toString())
+        const parsed = stream ? streamContent(client, result.body) : contentOf(client, JSON.parse(result.body.toString('utf8')))
+        assert.equal(parsed.text, TEXT)
+        record.limitation = 'Vendor-specific history/control degraded cleanly across protocols'
+      }
+      record.assertions.push(strictlyInvalid ? 'malformed-input-rejected-or-native-raw-preserved' : 'vendor-semantics-gracefully-degraded-or-native-preserved')
     } else {
       const fault = name.startsWith('http-error') ? 'http-rate-limit' : name.startsWith('inband') ? (stream ? 'inband-error' : 'inband-error-json') : name.startsWith('truncated') ? 'truncated-tool' : name.startsWith('invalid-arguments') ? 'invalid-arguments-json' : name.startsWith('chat-conflicting') ? 'chat-conflicting-id' : name.startsWith('responses-terminal') ? 'responses-terminal-mismatch' : 'malformed-json'
       const body = requestBody(client, stream), reply = wireReply(upstream, { transport, fault })

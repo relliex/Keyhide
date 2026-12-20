@@ -9,8 +9,8 @@
 احفظ مفاتيح API الحقيقية بعيداً عن شيفراتك وملفات `.env`، ووازن الحصص عبر عدة منصات مع التبديل التلقائي عند الفشل، وتنقّل بسلاسة بين OpenAI Chat وOpenAI Responses وAnthropic Messages وGoogle Gemini عبر `127.0.0.1`.
 
 <p>
-  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview">
-    <img src="https://img.shields.io/badge/release-v1.2.0--preview-7c3aed?style=for-the-badge" alt="الإصدار v1.2.0-preview" />
+  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0">
+    <img src="https://img.shields.io/badge/release-v1.2.0-7c3aed?style=for-the-badge" alt="الإصدار v1.2.0" />
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0ea5e9?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Electron-45-47848f?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 45" />
@@ -35,7 +35,7 @@
   <a href="#التوجيه-الذكي-والتحكم-في-السياق">التوجيه والسياق</a> ·
   <a href="#تجربة-سطح-المكتب-المظهر-الفاتح-والداكن">واجهة التطبيق</a> ·
   <a href="#البدء-السريع">البدء السريع</a> ·
-  <a href="#الجديد-في-v120-preview">v1.2.0-preview</a>
+  <a href="#الجديد-في-v120">v1.2.0</a>
 </p>
 
 </div>
@@ -79,8 +79,8 @@
 
 | بروتوكول العميل | عنوان الأساس SDK Base URL | مسار نقطة النهاية الكامل | العملاء الأنسب |
 | :--- | :--- | :--- | :--- |
-| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat/v1` | `/chat/v1/chat/completions` | حزم OpenAI القياسية، NextChat، Open WebUI |
-| **OpenAI Responses** | `http://127.0.0.1:7860/responses/v1` | `/responses/v1/responses` | Codex CLI، حزم Responses *(CC Switch: وضع Full URL)* |
+| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat` | `/chat/v1/chat/completions` | حزم OpenAI القياسية، NextChat، Open WebUI، CC Switch |
+| **OpenAI Responses** | `http://127.0.0.1:7860/responses` | `/responses/v1/responses` | Codex CLI، حزم Responses، CC Switch |
 | **Anthropic Messages** | `http://127.0.0.1:7860/claude` | `/claude/v1/messages` | Claude Code، حزم Anthropic Python/TS |
 | **Gemini Native** | `http://127.0.0.1:7860/gemini` | `/gemini/v1beta/models/{model}:generateContent` | Google GenAI SDK، عملاء Gemini REST *(البث عبر `:streamGenerateContent?alt=sse`)* |
 
@@ -164,21 +164,21 @@
 
 ### 1. تنزيل الإصدار الجاهز (Windows x64)
 
-نزّل أحدث إصدار تجريبي من [GitHub Releases (`v1.2.0-preview`)](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview):
+نزّل أحدث إصدار تجريبي من [GitHub Releases (`v1.2.0`)](https://github.com/relliex/Keyhide/releases/tag/v1.2.0):
 
 </div>
 
 | الحزمة | اسم الملف | الحجم | الأنسب لـ |
 | :--- | :--- | :--- | :--- |
-| **برنامج التثبيت** | [`Keyhide-Setup-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Setup-1.2.0-preview.exe) | 118 MB | تثبيت Windows القياسي مع اختصارات قائمة ابدأ |
-| **النسخة المحمولة** | [`Keyhide-Portable-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Portable-1.2.0-preview.exe) | 153 MB | تشغيل مباشر بدون تثبيت |
+| **برنامج التثبيت** | [`Keyhide-Setup-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Setup-1.2.0.exe) | 118 MB | تثبيت Windows القياسي مع اختصارات قائمة ابدأ |
+| **النسخة المحمولة** | [`Keyhide-Portable-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Portable-1.2.0.exe) | 153 MB | تشغيل مباشر بدون تثبيت |
 
 <details>
-<summary><strong>بصمات التحقق SHA-256 (v1.2.0-preview)</strong></summary>
+<summary><strong>بصمات التحقق SHA-256 (v1.2.0)</strong></summary>
 
 ```text
-5f05d33cfca2a75f3738d096dfef34a76fc066c881bcbc3c61df5587b694824a  Keyhide-Setup-1.2.0-preview.exe
-e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portable-1.2.0-preview.exe
+3df7f3d4e4db8506c9168057c8cc652c37cadc2e80888e750be9510b5be18f84  Keyhide-Setup-1.2.0.exe
+da81920c997e559149f0ce3c246df2193fd443be4143db5f65738c379d7d5496  Keyhide-Portable-1.2.0.exe
 ```
 
 </details>
@@ -203,7 +203,7 @@ e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portab
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:7860/chat/v1",
+    base_url="http://127.0.0.1:7860/chat",
     api_key="sk-keyhide-your-local-access-key",
 )
 
@@ -287,14 +287,14 @@ npm run build:win
 
 <div dir="rtl">
 
-## الجديد في v1.2.0-preview
+## الجديد في v1.2.0
 
-- **محرك IR موحد لـ 4 بروتوكولات والتمرير المباشر**: مسارات مخصصة `/chat/v1` و`/responses/v1` و`/claude` و`/gemini` مع إعادة توجيه النموذج بنطاق بايتات UTF-8، وترجمة ثنائية الاتجاه للأدوات والتفكير، وحفظ `thoughtSignature`، والبث الاصطناعي، وإشارات SSE keepalive.
+- **محرك IR موحد لـ 4 بروتوكولات والتمرير المباشر**: مسارات مخصصة `/chat` و`/responses` و`/claude` و`/gemini` مع إعادة توجيه النموذج بنطاق بايتات UTF-8، وترجمة ثنائية الاتجاه للأدوات والتفكير، وحفظ `thoughtSignature`، والبث الاصطناعي، وإشارات SSE keepalive.
 - **توجيه ذكي وعزل المفاتيح**: أوضاع `auto` / `by-model` / `by-path`، وأولوية مالك الاسم المستعار، ومعالجة `[1m]`، وسياسات `cooldown` / `ignore` / `disable` لحماية المفاتيح من أخطاء `400`.
 - **التحكم في السياق وملفات Claude Code**: حدود `maxContextTokens`، والاحتساب المحافظ بين المرشحين، ومولّد إعدادات JSON / PowerShell لـ Claude Code.
 - **واجهة حديثة وأداء محسّن**: مظاهر فاتح/داكن/النظام دون وميض، واختصارات `Ctrl+K` و`Alt+1..6`، والتحميل الكسول لـ Fastify، وقراءة استهلاك SSE المضغوط، والكتابة المجمّعة للتخزين.
 
-اطّلع على ملاحظات الإصدار الكاملة في [GitHub Releases — v1.2.0-preview](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview).
+اطّلع على ملاحظات الإصدار الكاملة في [GitHub Releases — v1.2.0](https://github.com/relliex/Keyhide/releases/tag/v1.2.0).
 
 ---
 

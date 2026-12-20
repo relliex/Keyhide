@@ -154,9 +154,9 @@ export async function* decodeStream(protocol: ApiProtocol, source: AsyncIterable
   for await (const rawEvent of decoder) {
     let event = rawEvent
     if (rawEvent.type === 'tool_start' && toolNames?.active) {
-      const restored = toolNames.fromWire(rawEvent.name)
-      if (restored !== rawEvent.name) aliasThoughtSignature(rawEvent.id, rawEvent.id, restored)
-      event = { ...rawEvent, name: restored }
+      const restored = toolNames.fromWireDetail(rawEvent.name)
+      if (restored.name !== rawEvent.name) aliasThoughtSignature(rawEvent.id, rawEvent.id, restored.name)
+      event = { ...rawEvent, name: restored.name, ...(restored.namespace ? { namespace: restored.namespace } : {}) }
     }
     if (event.type === 'text_delta' || event.type === 'tool_args_delta') {
       contentSize += event.type === 'text_delta' ? event.text.length : event.delta.length
@@ -235,7 +235,7 @@ async function* decodeAnthropicStream(source: AsyncIterable<Buffer | string>, re
         account(text)
         state.args = bounded(state.args, text)
         yield { type: 'tool_args_delta', index, delta: text }
-      } else if (state.kind !== 'other' || !['thinking_delta', 'signature_delta', 'compaction_delta'].includes(String(delta.type))) {
+      } else if (state.kind !== 'other' || typeof delta.type !== 'string' || delta.type === 'text_delta' || delta.type === 'input_json_delta' || !delta.type.endsWith('_delta')) {
         fail('内容块与 delta 类型不匹配')
       }
     } else if (type === 'content_block_stop') {
@@ -311,10 +311,7 @@ async function* decodeChatStream(source: AsyncIterable<Buffer | string>, redactM
     const failure = upstreamErrorDetail(body, frame.event, false, { redactMessage })
     if (failure) throw new UpstreamResponseError(failure)
     const choices = asArray(body.choices ?? [], 'stream.choices')
-    if (typeof body.id === 'string' && body.id) {
-      if (id && id !== body.id && !stop && choices.length > 0) fail('Chat 流 id 改变')
-      if (!id) id = body.id
-    }
+    if (typeof body.id === 'string' && body.id && !id) id = body.id
     if (typeof body.model === 'string' && body.model) model = body.model
     usageFromOpenAI(body.usage, usage, true)
     if (choices.length > 1) fail('Chat 流只支持单个候选结果')
@@ -331,6 +328,7 @@ async function* decodeChatStream(source: AsyncIterable<Buffer | string>, redactM
       if (typeof delta.content === 'string') text = delta.content
       else for (const raw of asArray(delta.content, 'stream.delta.content')) {
         const part = asRecord(raw, 'stream.content')
+        if (part.type === 'thinking' || part.type === 'reasoning') continue
         if (part.type !== 'text') fail('Chat 流只支持文本内容')
         text += stringOf(part.text, 'content.text')
       }
@@ -448,7 +446,7 @@ async function* decodeChatStream(source: AsyncIterable<Buffer | string>, redactM
 
 interface ResponsePart { index: number; text: string; textDone: boolean; closed: boolean }
 interface ResponseItem {
-  kind: 'text' | 'tool' | 'other'; id: string; hasExplicitId: boolean; callId: string; name: string; args: string; argsDone: boolean; closed: boolean; status?: string
+  kind: 'text' | 'tool' | 'other'; id: string; hasExplicitId: boolean; callId: string; name: string; namespace?: string; args: string; argsDone: boolean; closed: boolean; status?: string
   parts: Map<number, ResponsePart>
 }
 function jsonArgumentsMatch(accumulated: string, finalArgs: string): boolean {
@@ -500,7 +498,7 @@ async function* decodeResponsesStream(source: AsyncIterable<Buffer | string>, re
     if (terminal) fail('Responses 终态后仍有事件')
     if (type === 'response.created' || type === 'response.in_progress' || type === 'response.queued') {
       const response = asRecord(body.response, 'stream.response')
-      if (response.status != null && response.status !== 'in_progress' && response.status !== 'queued') fail('非终态事件 status 错误')
+      if (response.status != null && !['created', 'in_progress', 'queued'].includes(String(response.status))) fail('非终态事件 status 错误')
       if (typeof response.id === 'string' && response.id) { if (id && id !== response.id) fail('Responses id 改变'); id = response.id }
       if (typeof response.model === 'string' && response.model) model = response.model
       usageFromOpenAI(response.usage, usage)
@@ -523,9 +521,10 @@ async function* decodeResponsesStream(source: AsyncIterable<Buffer | string>, re
       items.set(index, item)
       if (kind === 'tool') {
         item.callId = stringOf(raw.call_id, 'function_call.call_id'); item.name = stringOf(raw.name, 'function_call.name')
+        item.namespace = typeof raw.namespace === 'string' && raw.namespace ? raw.namespace : undefined
         if (!item.callId || !item.name) fail('function_call 缺少 call_id/name')
         item.args = raw.arguments == null ? '' : stringOf(raw.arguments, 'function_call.arguments')
-        yield { type: 'tool_start', index: partIndex(index, 0), id: item.callId, name: item.name }
+        yield { type: 'tool_start', index: partIndex(index, 0), id: item.callId, name: item.name, ...(item.namespace ? { namespace: item.namespace } : {}) }
         if (item.args) yield { type: 'tool_args_delta', index: partIndex(index, 0), delta: item.args }
       } else if (kind === 'text') {
         for (const [contentIndex, rawPart] of asArray(raw.content ?? [], 'item.content').entries()) {
@@ -542,11 +541,18 @@ async function* decodeResponsesStream(source: AsyncIterable<Buffer | string>, re
       }
     } else if (type === 'response.content_part.added') {
       const [index, item] = bind(body), contentIndex = indexOf(body.content_index, 'content_index')
-      if (item.kind !== 'text' || item.parts.has(contentIndex)) fail('重复或错误 content_part.added')
+      // Reasoning items legitimately emit content_part.added (e.g. type: 'reasoning_text'); ignore cleanly.
+      if (item.kind === 'other') continue
+      if (item.kind !== 'text') fail('重复或错误 content_part.added')
       const raw = asRecord(body.part, 'stream.part')
       if (raw.type !== 'output_text' && raw.type !== 'text' && raw.type !== 'refusal') fail('无法转换的 content_part')
       const rawText = raw.type === 'refusal' ? raw.refusal : raw.text
       const text = rawText == null ? '' : stringOf(rawText, 'part.text')
+      const existing = item.parts.get(contentIndex)
+      if (existing) {
+        if (!existing.closed && existing.text === '' && text === '') continue
+        fail('重复或错误 content_part.added')
+      }
       const part = { index: partIndex(index, contentIndex), text, textDone: false, closed: false }
       item.parts.set(contentIndex, part)
       yield { type: 'text_start', index: part.index }
@@ -560,14 +566,19 @@ async function* decodeResponsesStream(source: AsyncIterable<Buffer | string>, re
     } else if (type === 'response.output_text.done' || type === 'response.refusal.done') {
       const part = yield* ensurePart(body, true)
       if (part.textDone) fail('重复 output_text.done')
-      const text = stringOf(type === 'response.refusal.done' ? body.refusal : body.text, 'done.text')
-      if (part.text !== text) {
-        if (!text.startsWith(part.text)) fail('done 文本与增量内容不一致')
-        const suffix = text.slice(part.text.length); part.text = bounded(part.text, suffix)
-        if (suffix) yield { type: 'text_delta', index: part.index, text: suffix }
+      const rawText = type === 'response.refusal.done' ? body.refusal : body.text
+      if (rawText != null) {
+        const text = stringOf(rawText, 'done.text')
+        if (part.text !== text) {
+          if (!text.startsWith(part.text)) fail('done 文本与增量内容不一致')
+          const suffix = text.slice(part.text.length); part.text = bounded(part.text, suffix)
+          if (suffix) yield { type: 'text_delta', index: part.index, text: suffix }
+        }
       }
       part.textDone = true
     } else if (type === 'response.content_part.done') {
+      const [, boundItem] = bind(body)
+      if (boundItem.kind === 'other') continue
       const part = yield* ensurePart(body, true)
       const raw = asRecord(body.part, 'stream.part')
       const rawText = raw.type === 'refusal' ? raw.refusal : raw.text
@@ -635,14 +646,20 @@ async function* decodeResponsesStream(source: AsyncIterable<Buffer | string>, re
           if (suffix) yield { type: 'text_delta', index: part.index, text: suffix }
           if (!part.closed) { part.closed = true; yield { type: 'text_end', index: part.index } }
         }
-        if (item.parts.size !== content.length) fail('output_item.done 丢失内容块')
+        if (item.parts.size !== content.length) {
+          if (content.length === 0 && [...item.parts.values()].every((part) => part.text === '')) {
+            for (const part of item.parts.values()) if (!part.closed) { part.closed = true; yield { type: 'text_end', index: part.index } }
+          } else {
+            fail('output_item.done 丢失内容块')
+          }
+        }
       }
       item.closed = true
     } else if (type === 'response.completed' || type === 'response.incomplete') {
       const response = asRecord(body.response, 'stream.response')
       if (response.error) errorOf(response, redactMessage)
       if (response.status !== (type === 'response.completed' ? 'completed' : 'incomplete')) fail('Responses 终态 envelope/status 不一致')
-      if (response.id != null && response.id !== id) fail('Responses 终态 id 不一致')
+      if (typeof response.id === 'string' && response.id && id && response.id !== id) fail('Responses 终态 id 不一致')
       usageFromOpenAI(response.usage, usage)
       if ([...items.values()].some((item) => !item.closed)) fail('Responses 终态存在未结束 output_item')
       const visibleItems = [...items.entries()].sort(([a], [b]) => a - b).filter(([, item]) => item.kind !== 'other')
@@ -667,7 +684,8 @@ async function* decodeResponsesStream(source: AsyncIterable<Buffer | string>, re
             if (raw.call_id !== item.callId || raw.name !== item.name || !jsonArgumentsMatch(item.args, finalArgs)) fail('Responses 终态工具参数不一致')
           } else {
             const texts = asArray(raw.content ?? [], 'response.output.content').map((part) => { const value = asRecord(part, 'content'); return value.type === 'refusal' ? value.refusal : value.text })
-            if (texts.length !== item.parts.size || texts.some((text, i) => text !== item.parts.get(i)?.text)) fail('Responses 终态文本不一致')
+            const allEmpty = texts.length === 0 && [...item.parts.values()].every((part) => part.text === '')
+            if (!allEmpty && (texts.length !== item.parts.size || texts.some((text, i) => text !== item.parts.get(i)?.text))) fail('Responses 终态文本不一致')
           }
         }
       }
@@ -698,7 +716,13 @@ async function* decodeGeminiStream(source: AsyncIterable<Buffer | string>, redac
     if (textOpen) { textOpen = false; yield { type: 'text_end', index: textIndex } }
   }
   for await (const frame of readSSE(source)) {
-    if (!frame.data.trim()) continue
+    const trimmed = frame.data.trim()
+    if (!trimmed) continue
+    // Some Gemini-compatible relays append a trailing OpenAI-style [DONE] marker after finishReason.
+    if (trimmed === '[DONE]') {
+      if (terminal) break
+      fail('Gemini 流缺少 finishReason 或阻断反馈')
+    }
     const parsed = jsonFrame(frame)
     const failure = upstreamErrorDetail(parsed, frame.event, false, { redactMessage })
     if (failure) throw new UpstreamResponseError(failure)
@@ -811,7 +835,7 @@ export async function aggregateStream(protocol: ApiProtocol, source: AsyncIterab
   let stop: StopReason = 'stop'
   let completed = false, contentSize = 0
   const usage = emptyUsage()
-  const blocks = new Map<number, { kind: 'text' | 'tool'; text: string; id: string; name: string }>()
+  const blocks = new Map<number, { kind: 'text' | 'tool'; text: string; id: string; name: string; namespace?: string }>()
   for await (const event of decodeStream(protocol, source, redactMessage, toolNames)) {
     if (event.type === 'text_delta' || event.type === 'tool_args_delta') {
       contentSize += event.type === 'text_delta' ? event.text.length : event.delta.length
@@ -831,7 +855,7 @@ export async function aggregateStream(protocol: ApiProtocol, source: AsyncIterab
       const block = blocks.get(event.index)
       if (block) block.text += event.text
     } else if (event.type === 'tool_start') {
-      blocks.set(event.index, { kind: 'tool', text: '', id: event.id, name: event.name })
+      blocks.set(event.index, { kind: 'tool', text: '', id: event.id, name: event.name, namespace: event.namespace })
     } else if (event.type === 'tool_args_delta') {
       const block = blocks.get(event.index)
       if (block) block.text += event.delta
@@ -855,7 +879,7 @@ export async function aggregateStream(protocol: ApiProtocol, source: AsyncIterab
       if (block.text) content.push({ type: 'text', text: block.text })
     } else {
       const args = normalizeToolArguments(block.text, 'tool_call.arguments')
-      content.push({ type: 'tool_call', id: block.id || 'call_unknown', name: block.name, arguments: args })
+      content.push({ type: 'tool_call', id: block.id || 'call_unknown', name: block.name, ...(block.namespace ? { namespace: block.namespace } : {}), arguments: args })
     }
   }
   return { id, model, created: Date.now(), content, stopReason: stop, usage }
@@ -1033,7 +1057,7 @@ function responsesEncoder(fallbackModel: string): Pick<StreamEncoder, 'push'> {
   let model = fallbackModel
   let created = Math.floor(Date.now() / 1000)
   const normalizeId = createToolCallIdNormalizer('openai-responses')
-  const blocks = new Map<number, { kind: 'text' | 'tool'; itemId: string; callId: string; name: string; text: string }>()
+  const blocks = new Map<number, { kind: 'text' | 'tool'; itemId: string; callId: string; name: string; namespace?: string; text: string }>()
   const endedItems = new Map<number, Record<string, unknown>>()
   let sequence = 0
   const emit = (event: string, data: Record<string, unknown>): string => frame(event, { ...data, sequence_number: sequence++ })
@@ -1087,8 +1111,8 @@ function responsesEncoder(fallbackModel: string): Pick<StreamEncoder, 'push'> {
         const callId = normalizeId(event.id)
         if (callId !== event.id) aliasThoughtSignature(event.id, callId, event.name)
         const itemId = sanitizeResponseItemId('fc', callId, outIdx)
-        blocks.set(event.index, { kind: 'tool', itemId, callId, name: event.name, text: '' })
-        return [emit('response.output_item.added', { type: 'response.output_item.added', output_index: outIdx, item: { id: itemId, type: 'function_call', status: 'in_progress', call_id: callId, name: event.name, arguments: '' } })]
+        blocks.set(event.index, { kind: 'tool', itemId, callId, name: event.name, namespace: event.namespace, text: '' })
+        return [emit('response.output_item.added', { type: 'response.output_item.added', output_index: outIdx, item: { id: itemId, type: 'function_call', status: 'in_progress', call_id: callId, name: event.name, ...(event.namespace ? { namespace: event.namespace } : {}), arguments: '' } })]
       }
       if (event.type === 'tool_args_delta') {
         const block = blocks.get(event.index)
@@ -1101,7 +1125,7 @@ function responsesEncoder(fallbackModel: string): Pick<StreamEncoder, 'push'> {
         if (!block) return []
         blocks.delete(event.index)
         const outIdx = blockIndex(event.index)
-        const item = { id: block.itemId, type: 'function_call', status: 'completed', call_id: block.callId, name: block.name, arguments: block.text || '{}' }
+        const item = { id: block.itemId, type: 'function_call', status: 'completed', call_id: block.callId, name: block.name, ...(block.namespace ? { namespace: block.namespace } : {}), arguments: block.text || '{}' }
         endedItems.set(outIdx, item)
         return [emit('response.function_call_arguments.done', { type: 'response.function_call_arguments.done', item_id: block.itemId, output_index: outIdx, arguments: block.text || '{}' })]
       }

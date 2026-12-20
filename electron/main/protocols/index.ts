@@ -1,4 +1,4 @@
-export { decodeRequest, encodeRequest, encodeRequestWithContext } from './requests'
+export { decodeRequest, decodeCountTokensRequest, estimateRequestTokens, encodeRequest, encodeRequestWithContext } from './requests'
 export { decodeResponse, encodeResponse, decodeError, encodeErrorBody } from './responses'
 export { pipeConvertedStream, readSSE, aggregateStream } from './stream'
 export {

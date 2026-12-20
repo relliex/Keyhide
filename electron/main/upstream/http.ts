@@ -7,7 +7,7 @@ import { APP_VERSION } from '../../shared/version'
 
 export const BACKEND_VERSION = APP_VERSION
 const hopByHop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
-const protocolHeaders = ['anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access', 'openai-beta', 'openai-organization', 'openai-project', 'x-stainless-arch', 'x-stainless-lang', 'x-stainless-os', 'x-stainless-package-version', 'x-stainless-retry-count', 'x-stainless-runtime', 'x-stainless-runtime-version', 'x-stainless-timeout', 'x-goog-api-key']
+const protocolHeaders = ['anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access', 'openai-beta', 'openai-organization', 'openai-project', 'originator', 'session-id', 'thread-id', 'x-client-request-id', 'x-stainless-arch', 'x-stainless-lang', 'x-stainless-os', 'x-stainless-package-version', 'x-stainless-retry-count', 'x-stainless-runtime', 'x-stainless-runtime-version', 'x-stainless-timeout', 'x-goog-api-key', 'x-goog-api-client']
 
 function filteredHeaders(original: IncomingHttpHeaders | Record<string, string>): OutgoingHttpHeaders {
   const connection = original.connection
@@ -23,10 +23,13 @@ export function buildUpstreamHeaders(platform: UpstreamPlatform, key: UpstreamKe
   const headers = filteredHeaders(original)
   for (const name of ['host', 'authorization', 'x-api-key', 'x-goog-api-key', 'content-length', 'expect', ...(crossProtocol ? protocolHeaders : [])]) delete headers[name]
   if (crossProtocol) {
+    for (const name of Object.keys(headers)) {
+      if (name.startsWith('x-codex-')) delete headers[name]
+    }
     delete headers.accept
     delete headers['accept-encoding']
     delete headers['content-type']
-    headers.accept = platform.upstreamProtocol === 'gemini' ? 'application/json' : '*/*'
+    headers.accept = platform.upstreamProtocol === 'gemini' ? 'text/event-stream, application/json' : '*/*'
     headers['content-type'] = 'application/json'
   }
   headers['user-agent'] ||= `keyhide/${BACKEND_VERSION}`
@@ -54,17 +57,29 @@ export interface SplitProxyPath {
   namespaceProtocol?: ApiProtocol
 }
 
+const unversionedV1Roots = new Set(['chat', 'responses', 'messages', 'complete', 'models', 'embeddings', 'completions', 'audio', 'files', 'uploads', 'images', 'batches', 'vector_stores', 'containers'])
+
 export function splitProxyPath(path: string): SplitProxyPath {
   const queryIndex = path.indexOf('?')
   const pathname = queryIndex < 0 ? path : path.slice(0, queryIndex)
   const query = queryIndex < 0 ? '' : path.slice(queryIndex)
   if (pathname.includes('\\')) throw new Error('请求路径包含非法分隔符')
   const segments = pathname.split('/').filter(Boolean)
-  for (const segment of segments) {
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index]
     let decoded: string
     try { decoded = decodeURIComponent(segment) } catch { throw new Error('请求路径编码无效') }
-    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+    if (decoded === '.' || decoded === '..' || decoded.includes('\\')) {
       throw new Error('请求路径不允许包含目录穿越段')
+    }
+    if (decoded.includes('/')) {
+      // Allow percent-encoded '/' only in a model-name segment directly under /models/<model>,
+      // while rejecting any empty, '.' or '..' components to preserve path-traversal safety.
+      const prev = segments[index - 1]
+      const parts = decoded.split('/')
+      if (prev !== 'models' || parts.some((part) => !part || part === '.' || part === '..')) {
+        throw new Error('请求路径不允许包含目录穿越段')
+      }
     }
   }
   const decodePlatformId = (value: string): string => {
@@ -75,27 +90,68 @@ export function splitProxyPath(path: string): SplitProxyPath {
   const namespaced = (start: number, platformId?: string): SplitProxyPath | null => {
     const protocol = protocolFromRoutePrefix(segments[start] || '')
     if (!protocol) return null
-    const version = segments[start + 1]
-    // Gemini 原生 API 同时存在 v1 与 v1beta 路径，其他协议只接受 v1。
-    const accepted = protocol === 'gemini' ? ['v1', 'v1beta'] : ['v1']
-    if (!accepted.includes(version || '')) throw new Error(`协议入口 /${segments[start]} 只接受 /${accepted.join(' 或 /')} 路径`)
-    const rest = segments.slice(start + 1)
-    return { upstreamPath: `/${rest.join('/')}${query}`, platformId, namespaceProtocol: protocol }
+    const tail = segments.slice(start + 1)
+    if (!tail.length) {
+      // Bare protocol roots (/chat, /responses, /claude, /gemini) are valid unified output URLs for direct POST / full-URL clients.
+      return { upstreamPath: `${protocol === 'gemini' ? '/v1beta' : '/v1'}${query}`, platformId, namespaceProtocol: protocol }
+    }
+    if (protocol === 'gemini') {
+      if (tail[0] === 'v1' || tail[0] === 'v1beta') {
+        // Collapse duplicated version prefixes such as /gemini/v1beta/v1beta/models/... or /gemini/v1/v1beta/models/...
+        let versionIndex = 0
+        while (versionIndex + 1 < tail.length && (tail[versionIndex + 1] === 'v1' || tail[versionIndex + 1] === 'v1beta')) versionIndex++
+        return { upstreamPath: `/${tail.slice(versionIndex).join('/')}${query}`, platformId, namespaceProtocol: protocol }
+      }
+      // Gemini Files API upload path: /gemini/upload/v1beta/files or /gemini/upload/v1/files
+      if (tail[0] === 'upload' && (tail[1] === 'v1' || tail[1] === 'v1beta')) {
+        return { upstreamPath: `/${tail.join('/')}${query}`, platformId, namespaceProtocol: protocol }
+      }
+      // Clients such as @ai-sdk/google append /models/... or /files directly to baseURL /gemini.
+      if (tail[0] === 'models' || tail[0] === 'files') {
+        return { upstreamPath: `/v1beta/${tail.join('/')}${query}`, platformId, namespaceProtocol: protocol }
+      }
+      throw new Error(`协议入口 /${segments[start]} 只接受 /v1、/v1beta、/upload/v1beta、/models 或 /files 路径`)
+    }
+    if (tail[0] === 'v1') {
+      // Collapse duplicated /v1/v1/... when clients append /v1/... to a /chat/v1 or /claude/v1 baseURL.
+      let versionIndex = 0
+      while (versionIndex + 1 < tail.length && tail[versionIndex + 1] === 'v1') versionIndex++
+      return { upstreamPath: `/${tail.slice(versionIndex).join('/')}${query}`, platformId, namespaceProtocol: protocol }
+    }
+    // Clients such as @ai-sdk/anthropic or unversioned OpenAI setups append /messages, /chat/completions, /responses or /models directly.
+    if (unversionedV1Roots.has(tail[0])) {
+      return { upstreamPath: `/v1/${tail.join('/')}${query}`, platformId, namespaceProtocol: protocol }
+    }
+    throw new Error(`协议入口 /${segments[start]} 只接受 /v1 路径`)
   }
   // /chat/...、/responses/...、/claude/...、/gemini/...
   const rootNamespace = namespaced(0)
   if (rootNamespace) return rootNamespace
-  // /{platformId}/chat/... 等形式，保留显式平台绑定；不能把旧版 /v1/chat/completions 误判为平台前缀。
-  if (segments.length >= 3 && !['v1', 'v1beta'].includes(segments[0]) && protocolFromRoutePrefix(segments[1])) {
+  // /{platformId}/chat、/{platformId}/responses/... 等形式，保留显式平台绑定；不能把旧版 /v1/chat/completions 误判为平台前缀。
+  if (segments.length >= 2 && !['v1', 'v1beta', 'upload'].includes(segments[0]) && protocolFromRoutePrefix(segments[1])) {
     const platformId = decodePlatformId(segments[0])
     const platformNamespace = namespaced(1, platformId)
     if (platformNamespace) return platformNamespace
   }
-  // 旧版 /v1 与 /v1beta 路径继续兼容，但无法区分 OpenAI Chat 与 Responses。
-  if (pathname === '/v1' || pathname.startsWith('/v1/') || pathname === '/v1beta' || pathname.startsWith('/v1beta/')) return { upstreamPath: path }
-  const match = /^\/([^/]+)(?=\/(?:v1|v1beta)(?:\/|$))/.exec(pathname)
+  const collapseVersions = (list: string[]): string => {
+    let versionIndex = 0
+    while (versionIndex + 1 < list.length && (list[versionIndex + 1] === 'v1' || list[versionIndex + 1] === 'v1beta')) versionIndex++
+    return `/${list.slice(versionIndex).join('/')}${query}`
+  }
+  // 旧版 /v1、/v1beta 与 Gemini /upload/v1beta 路径继续兼容。
+  if (pathname === '/v1' || pathname.startsWith('/v1/') || pathname === '/v1beta' || pathname.startsWith('/v1beta/') || pathname.startsWith('/upload/v1/') || pathname.startsWith('/upload/v1beta/')) {
+    if (segments.length >= 2 && (segments[1] === 'v1' || segments[1] === 'v1beta') && segments[0] !== 'upload') {
+      return { upstreamPath: collapseVersions(segments) }
+    }
+    return { upstreamPath: path }
+  }
+  const match = /^\/([^/]+)(?=\/(?:v1|v1beta|upload\/v1|upload\/v1beta)(?:\/|$))/.exec(pathname)
   if (!match) throw new Error('请求路径必须以 /chat、/responses、/claude、/gemini、/v1、/v1beta 或 /{platformId}/... 开头')
-  return { upstreamPath: path.slice(match[0].length), platformId: decodePlatformId(match[1]) }
+  const tail = segments.slice(1)
+  const upstreamPath = tail.length >= 2 && tail[0] !== 'upload' && (tail[1] === 'v1' || tail[1] === 'v1beta')
+    ? collapseVersions(tail)
+    : path.slice(match[0].length)
+  return { upstreamPath, platformId: decodePlatformId(match[1]) }
 }
 
 /** 移除下游 Gemini query key，绝不把它转发给上游；无此参数时保持原始编码字节。 */
@@ -122,11 +178,18 @@ export function buildUpstreamUrl(baseUrl: string, incomingPath: string): URL {
   const query = queryIndex < 0 ? '' : incomingPath.slice(queryIndex + 1)
   const basePath = url.pathname.replace(/\/+$/, '')
   const targetRoot = /^\/(v1beta|v1)(?:\/|$)/.exec(path)?.[1]
+  const uploadRoot = /^\/upload\/(v1beta|v1)(?:\/|$)/.exec(path)?.[1]
   const baseRoot = /(?:^|\/)(v1beta|v1)$/.exec(basePath)?.[1]
+  const customOpenAIVersionBase = targetRoot === 'v1' && (/(?:^|\/)v[2-9]\d*$/.test(basePath) || /(?:^|\/)(?:v1|v1beta)\/openai$/i.test(basePath))
   let expectedPrefix = basePath
-  if (targetRoot && baseRoot === targetRoot) {
-    path = path.slice(targetRoot.length + 1)
+  if ((targetRoot && baseRoot === targetRoot) || customOpenAIVersionBase) {
+    path = path.slice((targetRoot || 'v1').length + 1)
     url.pathname = `${basePath}${path || '/'}`
+  } else if (uploadRoot && baseRoot) {
+    // Gemini upload endpoint lives at <parent>/upload/v1beta/..., not <parent>/v1beta/upload/v1beta/...
+    const parent = basePath.slice(0, -(baseRoot.length + 1))
+    expectedPrefix = `${parent}/upload/${uploadRoot}`
+    url.pathname = `${parent}${path}`
   } else if (targetRoot && baseRoot && baseRoot !== targetRoot) {
     // Avoid doubling /v1/v1beta/... when a Gemini platform baseUrl specifies /v1 and generation targets /v1beta.
     const parent = basePath.slice(0, -(baseRoot.length + 1))

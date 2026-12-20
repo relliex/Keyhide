@@ -39,7 +39,9 @@ function httpStatus(value: unknown): number | undefined {
 
 /** Inspect only explicit error envelopes/failed terminals, not arbitrary generated text. */
 export function upstreamErrorDetail(value: unknown, event = '', force = false, options: ErrorDetailOptions = {}): UpstreamErrorDetail | null {
-  const body = record(value)
+  // Gemini streamGenerateContent HTTP errors are often wrapped in a 1-element JSON array: [{"error":{...}}].
+  const unwrapped = Array.isArray(value) && value.length === 1 && record(value[0]) ? value[0] : value
+  const body = record(unwrapped)
   if (!body) return force && typeof value === 'string' ? { message: boundedErrorMessage(value, options.redactMessage) } : null
   const response = record(body.response)
   const nested = body.error ?? response?.error

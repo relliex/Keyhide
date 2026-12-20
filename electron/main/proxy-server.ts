@@ -11,8 +11,8 @@ import { selectUpstream, selectKey, markKeySuccess, markKeyError, recordPartialU
 import { BACKEND_VERSION, buildUpstreamHeaders, buildUpstreamUrl, splitProxyPath, stripClientCredentialQuery, responseHeaders, openUpstream, collectResponse, canRetry, retryAfterMilliseconds, hasQuotaError, UpstreamTimeoutError, ClientAbortError, type SplitProxyPath } from './upstream/http'
 import { requestMetadata, responseTokenUsage, UsageTracker, type TokenUsage } from './upstream/usage'
 import { boundedErrorMessage, classifyUpstreamError, decodeBoundedErrorBody, isQuotaError, UpstreamResponseError, type ErrorMessageRedactor } from './upstream/errors'
-import { detectGenerationProtocol, geminiModelAction, retargetSameProtocolPath, targetGenerationPath, PROTOCOL_LABELS } from '../shared/protocols'
-import { decodeRequest, encodeRequestWithContext, decodeResponse, encodeResponse, decodeError, encodeErrorBody, pipeConvertedStream, aggregateStream, ProtocolConversionError, usageTotal, type IRRequest, type IRResponse, type IRUsage, type IRStreamEvent, type ToolNameMapper } from './protocols/index'
+import { detectGenerationProtocol, detectCountTokensProtocol, geminiModelAction, retargetSameProtocolPath, targetGenerationPath, PROTOCOL_LABELS } from '../shared/protocols'
+import { decodeRequest, decodeCountTokensRequest, estimateRequestTokens, encodeRequestWithContext, decodeResponse, encodeResponse, decodeError, encodeErrorBody, pipeConvertedStream, aggregateStream, ProtocolConversionError, usageTotal, type IRRequest, type IRResponse, type IRUsage, type IRStreamEvent, type ToolNameMapper } from './protocols/index'
 import { createStreamEncoder } from './protocols/stream'
 import { retargetJsonModel } from './model-body'
 import { configuredContextTokens } from '../shared/model-context'
@@ -168,7 +168,8 @@ function requestFormat(path: string): LogProtocol {
 function clientProtocol(req: FastifyRequest): ApiProtocol {
   try {
     const path = splitProxyPath(stripClientCredentialQuery(req.url))
-    return detectGenerationProtocol(path.upstreamPath.split('?')[0]) || path.namespaceProtocol || (requestFormat(path.upstreamPath) === 'anthropic' ? 'anthropic' : 'openai-chat')
+    const pathname = path.upstreamPath.split('?')[0]
+    return detectGenerationProtocol(pathname) || detectCountTokensProtocol(pathname) || path.namespaceProtocol || (requestFormat(path.upstreamPath) === 'anthropic' ? 'anthropic' : 'openai-chat')
   } catch { return 'openai-chat' }
 }
 
@@ -207,6 +208,57 @@ function capturedError(protocol: ApiProtocol, status: number, body: Buffer, head
 
 function responseProtocolFor(path: string): ApiProtocol | null {
   return detectGenerationProtocol(path.split('?')[0])
+}
+
+/**
+ * Resolve the effective downstream generation protocol and canonical upstream path.
+ * Supports:
+ * 1) Unified bare output URLs (POST /chat, /responses, /claude, /gemini, with or without /v1 or /v1beta)
+ * 2) Clients like CC Switch that append /v1/chat/completions onto /responses while sending a Responses payload (input)
+ * 3) Single-chat /chat/completions with a Chat messages payload
+ */
+function resolveEffectiveDownstream(
+  method: string,
+  path: SplitProxyPath,
+  metadata: { model: string; stream: boolean; bodyShape?: { hasMessages: boolean; hasInput: boolean; hasContents: boolean; hasPrompt: boolean } }
+): { downstream: ApiProtocol | null; upstreamPath: string; stream: boolean; stripGeminiBodyMeta: boolean } {
+  if (method !== 'POST') return { downstream: null, upstreamPath: path.upstreamPath, stream: metadata.stream, stripGeminiBodyMeta: false }
+  const queryIndex = path.upstreamPath.indexOf('?')
+  const pathname = queryIndex < 0 ? path.upstreamPath : path.upstreamPath.slice(0, queryIndex)
+  const query = queryIndex < 0 ? '' : path.upstreamPath.slice(queryIndex)
+  const pathProtocol = responseProtocolFor(path.upstreamPath)
+  const shape = metadata.bodyShape
+  // 1) Bare protocol entry POST (/chat, /chat/v1, /responses, /responses/v1, /claude, /claude/v1, /gemini, /gemini/v1beta)
+  if (!pathProtocol && path.namespaceProtocol && (pathname === '/v1' || pathname === '/v1beta')) {
+    if (path.namespaceProtocol === 'openai-chat') {
+      if (shape?.hasInput && !shape.hasMessages) return { downstream: 'openai-responses', upstreamPath: `/v1/responses${query}`, stream: metadata.stream, stripGeminiBodyMeta: false }
+      return { downstream: 'openai-chat', upstreamPath: `/v1/chat/completions${query}`, stream: metadata.stream, stripGeminiBodyMeta: false }
+    }
+    if (path.namespaceProtocol === 'openai-responses') {
+      if (shape?.hasMessages && !shape.hasInput) return { downstream: 'openai-chat', upstreamPath: `/v1/chat/completions${query}`, stream: metadata.stream, stripGeminiBodyMeta: false }
+      return { downstream: 'openai-responses', upstreamPath: `/v1/responses${query}`, stream: metadata.stream, stripGeminiBodyMeta: false }
+    }
+    if (path.namespaceProtocol === 'anthropic') {
+      return { downstream: 'anthropic', upstreamPath: `/v1/messages${query}`, stream: metadata.stream, stripGeminiBodyMeta: false }
+    }
+    if (path.namespaceProtocol === 'gemini' && shape?.hasContents && metadata.model) {
+      const sse = metadata.stream || /(?:^|[?&])alt=sse(?:&|$)/i.test(query)
+      return { downstream: 'gemini', upstreamPath: targetGenerationPath('gemini', metadata.model, sse), stream: sse, stripGeminiBodyMeta: true }
+    }
+  }
+  // 2) Client sent Responses JSON ({ input }) to /responses/(v1/)chat/completions (e.g. CC Switch without Full URL mode)
+  if (pathProtocol === 'openai-chat' && path.namespaceProtocol === 'openai-responses' && shape?.hasInput && !shape.hasMessages) {
+    return { downstream: 'openai-responses', upstreamPath: `/v1/responses${query}`, stream: metadata.stream, stripGeminiBodyMeta: false }
+  }
+  // 3) Client sent Chat JSON ({ messages }) to /chat/(v1/)responses
+  if (pathProtocol === 'openai-responses' && path.namespaceProtocol === 'openai-chat' && shape?.hasMessages && !shape.hasInput) {
+    return { downstream: 'openai-chat', upstreamPath: `/v1/chat/completions${query}`, stream: metadata.stream, stripGeminiBodyMeta: false }
+  }
+  // 4) Single-prefix /chat/completions with Chat messages payload (not legacy prompt completions)
+  if (!pathProtocol && pathname === '/v1/completions' && path.namespaceProtocol === 'openai-chat' && shape?.hasMessages && !shape.hasPrompt) {
+    return { downstream: 'openai-chat', upstreamPath: `/v1/chat/completions${query}`, stream: metadata.stream, stripGeminiBodyMeta: false }
+  }
+  return { downstream: pathProtocol, upstreamPath: path.upstreamPath, stream: metadata.stream, stripGeminiBodyMeta: false }
 }
 
 function patchModelBody(body: Buffer | null, model: string, requested: string): Buffer | null {
@@ -302,7 +354,7 @@ function buildSyntheticStreamFrames(protocol: ApiProtocol, response: IRResponse,
     if (item.type === 'text') {
       events.push({ type: 'text_start', index: item.index }, { type: 'text_delta', index: item.index, text: item.part.text }, { type: 'text_end', index: item.index })
     } else {
-      events.push({ type: 'tool_start', index: item.index, id: item.part.id, name: item.part.name }, { type: 'tool_args_delta', index: item.index, delta: item.part.arguments || '{}' }, { type: 'tool_end', index: item.index })
+      events.push({ type: 'tool_start', index: item.index, id: item.part.id, name: item.part.name, ...(item.part.namespace ? { namespace: item.part.namespace } : {}) }, { type: 'tool_args_delta', index: item.index, delta: item.part.arguments || '{}' }, { type: 'tool_end', index: item.index })
     }
   }
   events.push({ type: 'finish', stopReason: response.stopReason, usage: response.usage })
@@ -325,14 +377,31 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
     logRequest(req, null, '', 'openai-chat', 400, start, false, message)
     return
   }
+  const normalizedPathname = path.upstreamPath.split('?')[0]
+  if (req.method === 'GET' && (normalizedPathname === '/v1/models' || normalizedPathname === '/v1beta/models')) {
+    const kind: ModelListKind = path.namespaceProtocol === 'gemini' || normalizedPathname === '/v1beta/models'
+      ? 'gemini'
+      : path.namespaceProtocol === 'anthropic'
+        ? 'anthropic'
+        : path.namespaceProtocol
+          ? 'openai'
+          : 'auto'
+    sendModelList(req, reply, kind, path.platformId)
+    return
+  }
   const metadata = requestMetadata(body, String(req.headers['content-type'] || ''), path.upstreamPath)
-  const downstream = req.method === 'POST' ? responseProtocolFor(path.upstreamPath) : null
+  const resolved = resolveEffectiveDownstream(req.method, path, metadata)
+  const downstream = resolved.downstream
+  const effectiveUpstreamPath = resolved.upstreamPath
+  const countTokensProtocol = !downstream && req.method === 'POST' ? detectCountTokensProtocol(normalizedPathname) : null
   // 实际端点格式优先于入口前缀：入口只是接入提示，任意下游格式都应能自动转换到上游协议。
-  const format: LogProtocol = downstream || path.namespaceProtocol || requestFormat(path.upstreamPath)
+  const format: LogProtocol = downstream || countTokensProtocol || path.namespaceProtocol || requestFormat(effectiveUpstreamPath)
+  const errorProtocol: ApiProtocol = downstream || countTokensProtocol || path.namespaceProtocol || 'openai-chat'
   const controller = new AbortController()
   let upstreamFailed = false
-  let stream = metadata.stream
+  let stream = resolved.stream
   let ir: IRRequest | null = null
+  let countTokensIR: IRRequest | null = null
   const abort = (): void => { if (!reply.raw.writableFinished && !upstreamFailed) controller.abort() }
   req.raw.once('aborted', abort)
   reply.raw.once('close', abort)
@@ -361,6 +430,20 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
     ir.stream = stream
     return ir
   }
+  const getCountTokensIR = (): IRRequest => {
+    if (countTokensIR) return countTokensIR
+    if (!countTokensProtocol) throw new ConversionRequestError('该端点不支持 Token 计数转换')
+    if (!body) throw new ConversionRequestError('Token 计数请求需要 JSON 请求体')
+    let parsed: unknown
+    try { parsed = JSON.parse(body.toString('utf8')) } catch { throw new ConversionRequestError('请求体不是有效 JSON，无法进行 Token 计数转换') }
+    try {
+      countTokensIR = decodeCountTokensRequest(countTokensProtocol, parsed, metadata.model)
+    } catch (error) {
+      if (error instanceof ProtocolConversionError) throw new ConversionRequestError(error.message)
+      throw error
+    }
+    return countTokensIR
+  }
   try {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       if (controller.signal.aborted) throw new ClientAbortError()
@@ -378,13 +461,122 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
       const remaining = remainingTime()
       if (remaining <= 0) throw new UpstreamTimeoutError()
       upstreamFailed = false
-      let targetPath = path.upstreamPath
+      if (countTokensProtocol && upstreamProtocol !== countTokensProtocol) {
+        const countIR = getCountTokensIR()
+        const sendCount = (count: number, headers: IncomingHttpHeaders = {}): void => {
+          const payload = countTokensProtocol === 'anthropic' ? { input_tokens: count } : { totalTokens: count }
+          statusCode = 200
+          reportedError = null
+          writeHead(reply, 200, convertedHeaders(headers, 'json'))
+          reply.raw.end(JSON.stringify(payload))
+        }
+        if (upstreamProtocol === 'openai-chat' || upstreamProtocol === 'openai-responses' || !countIR.messages.length) {
+          sendCount(estimateRequestTokens(countIR))
+          return
+        }
+        let countTargetPath: string
+        let countOutBody: Buffer
+        try {
+          const encoded = encodeRequestWithContext(upstreamProtocol, { ...countIR, model: resolvedModel, stream: false }).body
+          if (upstreamProtocol === 'anthropic') {
+            countTargetPath = '/v1/messages/count_tokens'
+            const payload = { ...encoded }
+            for (const key of ['stream', 'max_tokens', 'temperature', 'top_p', 'top_k', 'stop_sequences']) delete payload[key]
+            countOutBody = Buffer.from(JSON.stringify(payload))
+          } else {
+            const cleanModel = resolvedModel.replace(/^models\//, '') || resolvedModel
+            countTargetPath = `/v1beta/models/${encodeURIComponent(cleanModel)}:countTokens`
+            const payload = { ...encoded }
+            delete payload.generationConfig
+            const wrapped = payload.systemInstruction != null || payload.tools != null || payload.toolConfig != null
+              ? { generateContentRequest: { model: `models/${cleanModel}`, ...payload } }
+              : { contents: payload.contents }
+            countOutBody = Buffer.from(JSON.stringify(wrapped))
+          }
+        } catch (error) {
+          if (error instanceof ProtocolConversionError) throw new ConversionRequestError(error.message)
+          throw error
+        }
+        let upstreamResponse: IncomingMessage | undefined
+        try {
+          const target = buildUpstreamUrl(platform.baseUrl, countTargetPath)
+          const headers = buildUpstreamHeaders(platform, key, req.headers, countOutBody, true)
+          const upstream = await openUpstream('POST', target, headers, countOutBody, remaining, controller.signal)
+          const response = upstream.response
+          upstreamResponse = response
+          statusCode = response.statusCode || 502
+          const retryable = canRetry('POST', statusCode, req.headers)
+          const alternate = retryable && attempt + 1 < MAX_ATTEMPTS && selectUpstream(metadata.model, data.settings.routeMode, data.settings.defaultPlatformId, path.platformId, excluded, true)
+          if (alternate) {
+            let errorBody: Buffer = Buffer.alloc(0)
+            try { errorBody = await collectWithTimeout(response, ERROR_CAPTURE_LIMIT, remainingTime()) } catch { response.destroy() }
+            finally { upstream.release() }
+            const failure = capturedError(upstreamProtocol, statusCode, errorBody, response.headers, selection)
+            markKeyError(platform.id, key.id, redactError(failure.summary, selection), statusCode, retryAfterMilliseconds(response.headers['retry-after']), failure.quota, key.key)
+            keyRecorded = true
+            continue
+          }
+          if (statusCode === 404 || statusCode === 405 || statusCode === 501) {
+            response.resume()
+            upstream.release()
+            sendCount(estimateRequestTokens(countIR))
+            return
+          }
+          if (statusCode >= 400 && statusCode !== 499) {
+            let errorBody: Buffer = Buffer.alloc(0)
+            try { errorBody = await collectWithTimeout(response, ERROR_CAPTURE_LIMIT, remainingTime()) } catch { response.destroy() }
+            finally { upstream.release() }
+            const failure = capturedError(upstreamProtocol, statusCode, errorBody, response.headers, selection)
+            reportedError = failure.summary
+            writeHead(reply, statusCode, convertedHeaders(response.headers, 'json'))
+            reply.raw.end(JSON.stringify(encodeErrorBody(countTokensProtocol, statusCode, failure.detail)))
+            markKeyError(platform.id, key.id, redactError(reportedError, selection), statusCode, retryAfterMilliseconds(response.headers['retry-after']), failure.quota, key.key)
+            keyRecorded = true
+            return
+          }
+          let responseBody: Buffer
+          try { responseBody = await collectWithTimeout(response, CONVERSION_CAPTURE_LIMIT, remainingTime()) }
+          finally { upstream.release() }
+          let count: number | null = null
+          try {
+            const parsed = JSON.parse(decodeModelResponse(responseBody, response.headers['content-encoding']).toString('utf8')) as Record<string, unknown>
+            const rawCount = upstreamProtocol === 'anthropic' ? parsed.input_tokens : parsed.totalTokens
+            if (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0) count = Math.floor(rawCount)
+          } catch { /* fall back to local estimate */ }
+          markKeySuccess(platform.id, key.id, 0, key.key)
+          keyRecorded = true
+          sendCount(count ?? estimateRequestTokens(countIR), response.headers)
+          return
+        } catch (error) {
+          if (error instanceof ClientAbortError || controller.signal.aborted) throw error
+          if (error instanceof ConversionRequestError) throw error
+          statusCode = error instanceof UpstreamTimeoutError ? 504 : 502
+          reportedError = redactError(error, selection)
+          if (!keyRecorded) { markKeyError(platform.id, key.id, reportedError, statusCode, undefined, false, key.key); keyRecorded = true }
+          if (reply.raw.headersSent || !canRetry('POST', statusCode, req.headers, error)) throw error
+          if (attempt + 1 >= MAX_ATTEMPTS || !selectUpstream(metadata.model, data.settings.routeMode, data.settings.defaultPlatformId, path.platformId, excluded, true)) throw error
+          void upstreamResponse
+          continue
+        }
+      }
+      let targetPath = effectiveUpstreamPath
       let outBody: Buffer | null = body
       let toolNames: ToolNameMapper | undefined
       if (downstream) {
         if (!converting) {
-          if (upstreamProtocol === 'gemini' && resolvedModel !== metadata.model) targetPath = retargetSameProtocolPath(path.upstreamPath, upstreamProtocol, resolvedModel)
-          else if (upstreamProtocol !== 'gemini') outBody = patchModelBody(body, resolvedModel, metadata.model)
+          if (upstreamProtocol === 'gemini') {
+            if (resolvedModel !== metadata.model) targetPath = retargetSameProtocolPath(effectiveUpstreamPath, upstreamProtocol, resolvedModel)
+            if (resolved.stripGeminiBodyMeta && body) {
+              try {
+                const parsed = JSON.parse(body.toString('utf8')) as Record<string, unknown>
+                delete parsed.model
+                delete parsed.stream
+                outBody = Buffer.from(JSON.stringify(parsed))
+              } catch { /* keep raw body */ }
+            }
+          } else {
+            outBody = patchModelBody(body, resolvedModel, metadata.model)
+          }
         } else {
           // 跨协议统一请求上游流式：适配只支持流式或长任务较慢的供应商；
           // 下游要求非流式时再聚合为完整 JSON。
@@ -407,7 +599,7 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
           targetPath = retargetSameProtocolPath(path.upstreamPath, 'gemini', resolvedModel)
         } else if (req.method === 'POST' && pathname === '/v1/messages/count_tokens') {
           outBody = patchModelBody(body, resolvedModel, metadata.model)
-        } else if (['GET', 'HEAD'].includes(req.method) && /^\/v1\/models\/[^/]+$/.test(pathname)) {
+        } else if (['GET', 'HEAD'].includes(req.method) && /^\/v1\/models\/.+$/.test(pathname)) {
           const query = path.upstreamPath.slice(pathname.length)
           targetPath = `/v1/models/${encodeURIComponent(resolvedModel)}${query}`
         }
@@ -557,8 +749,15 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
           } else {
             try {
               const parsed = JSON.parse(decodedText)
-              usage = responseTokenUsage(parsed)
-              decodedResponse = decodeResponse(upstreamProtocol, parsed, resolvedModel, messageRedactor(selection), toolNames)
+              if (upstreamProtocol === 'gemini' && Array.isArray(parsed)) {
+                // Gemini streamGenerateContent without ?alt=sse (or relays ignoring alt=sse) returns a JSON array of chunks.
+                decodedResponse = await aggregateStream('gemini', (async function* () {
+                  for (const item of parsed) yield `data: ${JSON.stringify(item)}\n\n`
+                })(), resolvedModel, messageRedactor(selection), toolNames)
+              } else {
+                usage = responseTokenUsage(parsed)
+                decodedResponse = decodeResponse(upstreamProtocol, parsed, resolvedModel, messageRedactor(selection), toolNames)
+              }
             } catch (error) {
               if (error instanceof UpstreamResponseError) throw error
               if (error instanceof ProtocolConversionError) throw new ConversionUpstreamError(error.message)
@@ -659,23 +858,23 @@ async function handleProxy(req: FastifyRequest, reply: FastifyReply): Promise<vo
     }
     reportedError = '没有符合路由规则的可用上游平台或 Key'
     statusCode = 503
-    reply.code(statusCode).send(encodeErrorBody(downstream || path.namespaceProtocol || 'openai-chat', statusCode, { message: reportedError, type: 'server_error' }))
+    reply.code(statusCode).send(encodeErrorBody(errorProtocol, statusCode, { message: reportedError, type: 'server_error' }))
   } catch (error) {
     if (error instanceof ConversionRequestError) {
       statusCode = 400
       reportedError = redactError(error, selection)
-      if (!reply.raw.headersSent) reply.code(400).send(encodeErrorBody(downstream || 'openai-chat', 400, { message: reportedError, type: 'invalid_request_error' }))
+      if (!reply.raw.headersSent) reply.code(400).send(encodeErrorBody(errorProtocol, 400, { message: reportedError, type: 'invalid_request_error' }))
       else if (!reply.raw.destroyed) reply.raw.destroy()
     } else if (error instanceof ConversionUpstreamError) {
       statusCode = 502
       reportedError = redactError(error, selection)
-      if (!reply.raw.headersSent) reply.code(502).send(encodeErrorBody(downstream || 'openai-chat', 502, { message: reportedError, type: 'upstream_error' }))
+      if (!reply.raw.headersSent) reply.code(502).send(encodeErrorBody(errorProtocol, 502, { message: reportedError, type: 'upstream_error' }))
       else if (!reply.raw.destroyed) reply.raw.destroy()
     } else {
       const aborted = error instanceof ClientAbortError || controller.signal.aborted
       statusCode = aborted ? 499 : error instanceof UpstreamTimeoutError ? 504 : 502
       reportedError = aborted ? '客户端断开连接或服务已停止' : redactError(error, selection)
-      if (!aborted && !reply.raw.headersSent && !reply.raw.destroyed) reply.code(statusCode).send(encodeErrorBody(downstream || 'openai-chat', statusCode, { message: reportedError, type: 'upstream_error' }))
+      if (!aborted && !reply.raw.headersSent && !reply.raw.destroyed) reply.code(statusCode).send(encodeErrorBody(errorProtocol, statusCode, { message: reportedError, type: 'upstream_error' }))
       else if (!reply.raw.destroyed && !reply.raw.writableFinished) reply.raw.destroy()
     }
   } finally {
@@ -714,6 +913,15 @@ function geminiModelList(models: string[], platformId?: string): Record<string, 
   }) }
 }
 
+type ModelListKind = 'openai' | 'anthropic' | 'gemini' | 'auto'
+
+function sendModelList(req: FastifyRequest, reply: FastifyReply, kind: ModelListKind, platformId?: string): void {
+  const models = platformId ? getAllAvailableModels(platformId) : modelList()
+  // 模型目录始终由 Keyhide 返回，忽略分页/查询参数，避免不同上游协议在模型列表路径上返回 404。
+  const actual = kind === 'auto' ? (typeof req.headers['anthropic-version'] === 'string' ? 'anthropic' : 'openai') : kind
+  reply.send(actual === 'gemini' ? geminiModelList(models, platformId) : actual === 'anthropic' ? anthropicModelList(models, platformId) : openAIModelList(models, platformId))
+}
+
 function createServer(): FastifyInstance {
   const data = loadData()
   const Fastify = require('fastify') as typeof import('fastify').default
@@ -731,12 +939,8 @@ function createServer(): FastifyInstance {
       logRequest(req, null, '', format, 401, Date.now(), false, 'Invalid API key')
     }
   })
-  type ModelListKind = 'openai' | 'anthropic' | 'gemini' | 'auto'
   const listRoute = (kind: ModelListKind, prefix?: string) => async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const models = prefix ? getAllAvailableModels(prefix) : modelList()
-    // 模型目录始终由 Keyhide 返回，忽略分页/查询参数，避免不同上游协议在模型列表路径上返回 404。
-    const actual = kind === 'auto' ? (typeof req.headers['anthropic-version'] === 'string' ? 'anthropic' : 'openai') : kind
-    reply.send(actual === 'gemini' ? geminiModelList(models, prefix) : actual === 'anthropic' ? anthropicModelList(models, prefix) : openAIModelList(models, prefix))
+    sendModelList(req, reply, kind, prefix)
   }
   const platformListRoute = (kind: ModelListKind) => async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const platformId = (req.params as { platformId?: string }).platformId
@@ -746,24 +950,36 @@ function createServer(): FastifyInstance {
   app.get('/v1beta/models', listRoute('gemini'))
   app.get('/:platformId/v1/models', platformListRoute('auto'))
   app.get('/:platformId/v1beta/models', platformListRoute('gemini'))
+  app.get('/chat/models', listRoute('openai'))
   app.get('/chat/v1/models', listRoute('openai'))
+  app.get('/responses/models', listRoute('openai'))
   app.get('/responses/v1/models', listRoute('openai'))
+  app.get('/claude/models', listRoute('anthropic'))
   app.get('/claude/v1/models', listRoute('anthropic'))
+  app.get('/gemini/models', listRoute('gemini'))
   app.get('/gemini/v1/models', listRoute('gemini'))
   app.get('/gemini/v1beta/models', listRoute('gemini'))
+  app.get('/:platformId/chat/models', platformListRoute('openai'))
   app.get('/:platformId/chat/v1/models', platformListRoute('openai'))
+  app.get('/:platformId/responses/models', platformListRoute('openai'))
   app.get('/:platformId/responses/v1/models', platformListRoute('openai'))
+  app.get('/:platformId/claude/models', platformListRoute('anthropic'))
   app.get('/:platformId/claude/v1/models', platformListRoute('anthropic'))
+  app.get('/:platformId/gemini/models', platformListRoute('gemini'))
   app.get('/:platformId/gemini/v1/models', platformListRoute('gemini'))
   app.get('/:platformId/gemini/v1beta/models', platformListRoute('gemini'))
   app.all('/v1', handleProxy)
   app.all('/v1/*', handleProxy)
   app.all('/v1beta', handleProxy)
   app.all('/v1beta/*', handleProxy)
+  app.all('/upload/v1/*', handleProxy)
+  app.all('/upload/v1beta/*', handleProxy)
   app.all('/:platformId/v1', handleProxy)
   app.all('/:platformId/v1/*', handleProxy)
   app.all('/:platformId/v1beta', handleProxy)
   app.all('/:platformId/v1beta/*', handleProxy)
+  app.all('/:platformId/upload/v1/*', handleProxy)
+  app.all('/:platformId/upload/v1beta/*', handleProxy)
   for (const prefix of ['chat', 'responses', 'claude', 'gemini']) {
     app.all(`/${prefix}`, handleProxy)
     app.all(`/${prefix}/*`, handleProxy)

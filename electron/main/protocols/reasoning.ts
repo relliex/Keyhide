@@ -35,7 +35,9 @@ export function decodeReasoning(protocol: ApiProtocol, body: Record<string, unkn
     if (!['adaptive', 'enabled', 'disabled'].includes(String(thinking.type))) throw new ProtocolConversionError('thinking.type', '必须是 adaptive、enabled 或 disabled')
     const mode = thinking.type as IRReasoning['mode']
     const display = thinking.display
-    if (display != null && display !== 'omitted' && display !== 'summarized') throw new ProtocolConversionError('thinking.display', '只支持 omitted 或 summarized')
+    if (display != null && (typeof display !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(display))) {
+      throw new ProtocolConversionError('thinking.display', '必须是有效的显示模式字符串（如 omitted、summarized、updates）')
+    }
     if (mode === 'disabled') return { mode: 'disabled', field: 'thinking' }
     const budget = thinking.budget_tokens
     if (mode !== 'enabled' && budget != null) throw new ProtocolConversionError('thinking.budget_tokens', '只有 enabled 模式支持固定预算')
@@ -57,9 +59,10 @@ export function decodeReasoning(protocol: ApiProtocol, body: Record<string, unkn
     }
   }
   if (protocol === 'openai-chat' || protocol === 'openai-responses') {
-    const field = protocol === 'openai-chat' ? 'reasoning_effort' : 'reasoning'
+    const useReasoningObj = protocol === 'openai-responses' || (body.reasoning_effort == null && body.reasoning != null)
+    const field = useReasoningObj ? 'reasoning' : 'reasoning_effort'
     if (body[field] == null) return undefined
-    const config = protocol === 'openai-chat' ? { effort: body[field] } : asRecord(body[field], field)
+    const config = field === 'reasoning_effort' ? { effort: body[field] } : asRecord(body[field], field)
     const disabled = config.effort === 'none'
     const level = disabled ? undefined : effort(config.effort, `${field}.effort`)
     if (!disabled && !level) return undefined
@@ -76,8 +79,12 @@ export function decodeReasoning(protocol: ApiProtocol, body: Record<string, unkn
   if (budget != null && rawLevel != null) throw new ProtocolConversionError('generationConfig.thinkingConfig', 'thinkingBudget 与 thinkingLevel 不能并存')
   if (budget != null && (typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget < -1)) throw new ProtocolConversionError('generationConfig.thinkingConfig.thinkingBudget', '须为 -1、0 或正整数')
   if (includeThoughts != null && typeof includeThoughts !== 'boolean') throw new ProtocolConversionError('generationConfig.thinkingConfig.includeThoughts', '必须是布尔值')
-  const level = rawLevel == null ? undefined : effort(String(rawLevel).toLowerCase(), 'generationConfig.thinkingConfig.thinkingLevel')
-  const mode = budget === 0 ? 'disabled' : typeof budget === 'number' && budget > 0 ? 'enabled' : 'adaptive'
+  const normalizedRawLevel = rawLevel == null ? undefined : String(rawLevel).toLowerCase()
+  const levelDisabled = normalizedRawLevel === 'none'
+  const level = normalizedRawLevel == null || normalizedRawLevel === 'thinking_level_unspecified' || levelDisabled
+    ? undefined
+    : effort(normalizedRawLevel, 'generationConfig.thinkingConfig.thinkingLevel')
+  const mode = budget === 0 || levelDisabled ? 'disabled' : typeof budget === 'number' && budget > 0 ? 'enabled' : 'adaptive'
   return {
     mode,
     effort: level,
@@ -87,11 +94,61 @@ export function decodeReasoning(protocol: ApiProtocol, body: Record<string, unkn
   }
 }
 
+function effortToAnthropicBudget(level: IRReasoning['effort']): number {
+  switch (level) {
+    case 'minimal': return 1024
+    case 'low': return 2048
+    case 'medium': return 8192
+    case 'high':
+    case 'xhigh':
+    case 'max': return 16384
+    default: return 8192
+  }
+}
+
+function stripModelVendorPrefix(model: string): string {
+  const idx = model.lastIndexOf('/')
+  return idx >= 0 ? model.slice(idx + 1) : model
+}
+
+export function isExplicitlyNonReasoningOpenAIModel(model: string): boolean {
+  const name = stripModelVendorPrefix(model).toLowerCase()
+  if (!name) return false
+  return /^(?:gpt-4o(?:$|[-_.:])|gpt-4\.1(?:$|[-_.:])|gpt-4-turbo(?:$|[-_.:])|gpt-4(?:$|[-_.:]\d)|gpt-4$|gpt-3\.5|deepseek-chat(?:$|[-_.:])|deepseek-v3(?:$|[-_.:])|qwen-(?:turbo|plus|max)(?:$|[-_.:]))/.test(name)
+}
+
+export function isExplicitlyNonThinkingGeminiModel(model: string): boolean {
+  const name = stripModelVendorPrefix(model).toLowerCase()
+  if (!name || name.includes('thinking')) return false
+  return /^gemini-(?:1\.0|1\.5|2\.0)(?:$|[-_.:])/.test(name)
+}
+
+export function isExplicitlyNonThinkingAnthropicModel(model: string): boolean {
+  const name = stripModelVendorPrefix(model).toLowerCase()
+  if (!name) return false
+  return /^claude-3(?:[-.](?:0|5))?-(?:haiku|sonnet|opus)(?:$|[-_.:])/.test(name)
+}
+
+export function isBudgetOnlyAnthropicModel(model: string): boolean {
+  const name = stripModelVendorPrefix(model).toLowerCase()
+  if (!name) return false
+  return /^claude-(?:3[-.]7-|sonnet-4(?:$|[-.](?:2025|0|1|5))|opus-4(?:$|[-.](?:2025|0|1|5))|haiku-4[-.]5|4[-.](?:0|1|5)-)/.test(name)
+}
+
 export function encodeReasoning(protocol: ApiProtocol, reasoning: IRReasoning | undefined, model = ''): Record<string, unknown> {
   if (!reasoning) return {}
   const { mode, effort: level, budgetTokens, display } = reasoning
   if (protocol === 'anthropic') {
+    if (isExplicitlyNonThinkingAnthropicModel(model)) return {}
     if (mode === 'disabled') return { thinking: { type: 'disabled' } }
+    if (mode === 'adaptive' && isBudgetOnlyAnthropicModel(model)) {
+      return {
+        thinking: {
+          type: 'enabled',
+          budget_tokens: effortToAnthropicBudget(level)
+        }
+      }
+    }
     const mappedLevel = level === 'minimal' ? 'low' : level === 'xhigh' ? 'max' : level
     const budget = mode === 'enabled' ? Math.max(1024, budgetTokens ?? 1024) : undefined
     return {
@@ -104,8 +161,8 @@ export function encodeReasoning(protocol: ApiProtocol, reasoning: IRReasoning | 
     }
   }
   if (protocol === 'openai-chat' || protocol === 'openai-responses') {
-    // Most non-GPT-5.1 OpenAI-compatible endpoints reject reasoning_effort='none'; omitting cleanly disables explicit reasoning.
-    if (mode === 'disabled') return {}
+    // Most non-GPT-5.1 OpenAI-compatible endpoints reject reasoning_effort='none', and non-reasoning models (e.g. gpt-4o, gpt-4.1, deepseek-chat) reject reasoning_effort outright.
+    if (mode === 'disabled' || isExplicitlyNonReasoningOpenAIModel(model)) return {}
     const mappedLevel = budgetTokens !== undefined
       ? budgetToEffort(budgetTokens)
       : level === 'max'
@@ -114,6 +171,7 @@ export function encodeReasoning(protocol: ApiProtocol, reasoning: IRReasoning | 
     if (protocol === 'openai-chat') return { reasoning_effort: mappedLevel }
     return { reasoning: { effort: mappedLevel } }
   }
+  if (isExplicitlyNonThinkingGeminiModel(model)) return {}
   if (mode === 'disabled') {
     // Gemini 2.5 Pro forbids thinkingBudget: 0 (minimum is 128).
     if (/gemini-2\.5-pro/i.test(model)) return {}

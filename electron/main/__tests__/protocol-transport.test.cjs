@@ -396,9 +396,6 @@ test('only POST generation endpoints convert; countTokens/embedContent and GET/D
     })
   }
   const negative = [
-    ['anthropic', 'POST', '/v1/messages/count_tokens'],
-    ['gemini', 'POST', '/v1beta/models/m:countTokens'],
-    ['gemini', 'POST', '/v1/models/m:countTokens'],
     ['gemini', 'POST', '/v1beta/models/m:embedContent'],
     ['gemini', 'POST', '/v1beta/models/m:batchEmbedContents'],
     ['openai-chat', 'POST', '/v1/embeddings'],
@@ -420,6 +417,20 @@ test('only POST generation endpoints convert; countTokens/embedContent and GET/D
       assert.equal(f.calls[before].url, pathname)
       assert.deepEqual(f.calls[before].body, input || Buffer.alloc(0), 'Non-generation JSON must not be decoded/re-encoded')
       assert.deepEqual(result.body, Buffer.from(JSON.stringify(nativeResponse(upstreamProtocol))), 'Non-generation response must not be converted')
+    })
+  }
+  // Same-protocol count_tokens / :countTokens remains byte-exact raw passthrough.
+  for (const [protocol, pathname] of [['anthropic', '/v1/messages/count_tokens'], ['gemini', '/v1beta/models/m:countTokens'], ['gemini', '/v1/models/m:countTokens']]) {
+    await t.test(`same-protocol POST ${pathname} stays byte-exact`, async () => {
+      upstreamProtocol = protocol
+      const input = Buffer.from('{ "model" : "m", "vendor":"opaque 北京", "n":1e+02 }\n')
+      const before = f.calls.length
+      const platform = f.db.getData().platforms.find((p) => p.upstreamProtocol === protocol)
+      const result = await f.send(protocol, protocol, input, { method: 'POST', url: `/${platform.id}/${PREFIX[protocol]}${pathname}` })
+      assert.equal(result.status, 200, result.body.toString())
+      assert.equal(f.calls.length, before + 1)
+      assert.equal(f.calls[before].url, pathname)
+      assert.deepEqual(f.calls[before].body, input)
     })
   }
 })

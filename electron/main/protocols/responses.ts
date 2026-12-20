@@ -20,9 +20,10 @@ export function decodeResponse(protocol: ApiProtocol, value: unknown, modelHint:
   const ids = new Set<string>()
   for (const part of response.content) if (part.type === 'tool_call') {
     if (toolNames?.active) {
-      const restored = toolNames.fromWire(part.name)
-      if (restored !== part.name) aliasThoughtSignature(part.id, part.id, restored, part.arguments)
-      part.name = restored
+      const restored = toolNames.fromWireDetail(part.name)
+      if (restored.name !== part.name) aliasThoughtSignature(part.id, part.id, restored.name, part.arguments)
+      part.name = restored.name
+      if (restored.namespace) part.namespace = restored.namespace
     }
     if (!part.id || !part.name || ids.has(part.id)) throw new ProtocolConversionError('tool_call', '工具调用缺少 id/name 或重复 id')
     ids.add(part.id)
@@ -118,6 +119,7 @@ function chatMessageText(value: unknown): string {
   if (typeof value === 'string') return value
   return asArray(value, 'response.message.content').map((raw) => {
     const part = asRecord(raw, 'response.message.content')
+    if (part.type === 'thinking' || part.type === 'reasoning') return ''
     if (part.type !== 'text' || typeof part.text !== 'string') throw new ProtocolConversionError('response.message.content', '只支持可见文本内容')
     return part.text
   }).join('')
@@ -151,8 +153,9 @@ function decodeResponsesResponse(value: unknown, modelHint: string): IRResponse 
       if (item.status === 'incomplete' || (body.status === 'incomplete' && item.status !== 'completed')) throw new ProtocolConversionError('response.output.status', '未完成的 function_call 不能转换为可执行工具调用')
       const args = normalizeToolArguments(item.arguments, 'tool_call.arguments')
       const id = (typeof item.call_id === 'string' && item.call_id) || (typeof item.id === 'string' && item.id) || generatedToolCallId(reserved)
+      const namespace = typeof item.namespace === 'string' && item.namespace ? item.namespace : undefined
       reserved.add(id)
-      content.push({ type: 'tool_call', id, name: typeof item.name === 'string' ? item.name : '', arguments: args })
+      content.push({ type: 'tool_call', id, name: typeof item.name === 'string' ? item.name : '', ...(namespace ? { namespace } : {}), arguments: args })
       if (body.status === 'completed') stopReason = 'tool_calls'
     } else {
       if (item.type !== 'reasoning') throw new ProtocolConversionError('response.output.type', `无法转换供应商内置输出 ${String(item.type)}`)
@@ -318,7 +321,7 @@ function encodeResponsesResponse(response: IRResponse): Record<string, unknown> 
     else if (part.type === 'tool_call') {
       const callId = normalizeId(part.id)
       if (callId !== part.id) aliasThoughtSignature(part.id, callId, part.name, part.arguments)
-      output.push({ id: sanitizeResponseItemId('fc', callId, output.length), type: 'function_call', status: 'completed', call_id: callId, name: part.name, arguments: part.arguments || '{}' })
+      output.push({ id: sanitizeResponseItemId('fc', callId, output.length), type: 'function_call', status: 'completed', call_id: callId, name: part.name, ...(part.namespace ? { namespace: part.namespace } : {}), arguments: part.arguments || '{}' })
     } else throw new ProtocolConversionError('response.content', '无法编码的助手内容')
   }
   const prompt = usageTotal({ input: response.usage.input, output: 0, cacheRead: response.usage.cacheRead, cacheWrite: response.usage.cacheWrite })

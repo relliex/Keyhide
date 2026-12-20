@@ -32,7 +32,7 @@ export const PROTOCOL_ROUTE_PREFIX: Record<ApiProtocol, string> = {
   gemini: 'gemini'
 }
 
-/** 供 UI 展示的基础地址路径，例如 /chat、/responses。 */
+/** 供 UI 展示的基础地址路径，四个输出模式各自对应独立简洁前缀。 */
 export const PROTOCOL_BASE_PATH: Record<ApiProtocol, string> = {
   anthropic: '/claude',
   'openai-chat': '/chat',
@@ -40,11 +40,11 @@ export const PROTOCOL_BASE_PATH: Record<ApiProtocol, string> = {
   gemini: '/gemini'
 }
 
-/** SDK 使用的基础路径；OpenAI SDK 需要包含 /v1，而 Messages 和 Gemini SDK 自行追加版本路径。 */
+/** 统一给所有客户端与 SDK 使用的接入地址；后端自动兼容省略/携带/重复 /v1 及直连 POST。 */
 export const PROTOCOL_SDK_BASE_PATH: Record<ApiProtocol, string> = {
   anthropic: '/claude',
-  'openai-chat': '/chat/v1',
-  'openai-responses': '/responses/v1',
+  'openai-chat': '/chat',
+  'openai-responses': '/responses',
   gemini: '/gemini'
 }
 
@@ -78,12 +78,43 @@ export function detectGenerationProtocol(pathname: string): ApiProtocol | null {
   return null
 }
 
-/** Gemini 原生路径中的模型与动作，例如 /v1beta/models/gemini-2.0:generateContent */
+/** 从下游路径识别 Token 计数接口（Anthropic count_tokens 与 Gemini :countTokens）。 */
+export function detectCountTokensProtocol(pathname: string): 'anthropic' | 'gemini' | null {
+  if (pathname === '/v1/messages/count_tokens') return 'anthropic'
+  const gemini = geminiModelAction(pathname)
+  if (gemini && gemini.action === 'countTokens') return 'gemini'
+  return null
+}
+
+const GEMINI_MODEL_ACTIONS = new Set([
+  'generateContent',
+  'streamGenerateContent',
+  'countTokens',
+  'embedContent',
+  'batchEmbedContents',
+  'asyncBatchEmbedContent',
+  'predict',
+  'predictLongRunning',
+  'generateAnswer',
+  'generateText',
+  'generateMessage',
+  'countTextTokens',
+  'countMessageTokens',
+  'embedText',
+  'batchEmbedText'
+])
+
+/** Gemini 原生路径中的模型与动作，例如 /v1beta/models/gemini-2.0:generateContent，支持含 / 与 : 的模型名。 */
 export function geminiModelAction(pathname: string): { version: 'v1' | 'v1beta'; model: string; action: string; stream: boolean } | null {
-  const match = /^\/(v1|v1beta)\/models\/([^/:]+):([A-Za-z]+)$/.exec(pathname)
-  if (!match) return null
+  const match = /^\/(v1|v1beta)\/models\/(.+):([A-Za-z]+)$/.exec(pathname)
+  if (!match || !GEMINI_MODEL_ACTIONS.has(match[3])) return null
   let model = ''
   try { model = decodeURIComponent(match[2]) } catch { return null }
+  if (!model || model.startsWith('/') || model.endsWith('/') || model.includes('\\') || /[\u0000-\u001f\u007f]/.test(model)) return null
+  const parts = model.split('/')
+  if (parts.some((part) => !part || part === '.' || part === '..')) return null
+  // Gemini clients that echo catalog names ("models/<id>") may double the prefix as /v1beta/models/models/<id>:action.
+  if (parts.length >= 2 && parts[0] === 'models') model = parts.slice(1).join('/')
   if (!model) return null
   return { version: match[1] as 'v1' | 'v1beta', model, action: match[3], stream: match[3] === 'streamGenerateContent' }
 }
@@ -94,7 +125,10 @@ export function targetGenerationPath(protocol: ApiProtocol, model: string, strea
     case 'anthropic': return '/v1/messages'
     case 'openai-chat': return '/v1/chat/completions'
     case 'openai-responses': return '/v1/responses'
-    case 'gemini': return `/v1beta/models/${encodeURIComponent(model)}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`
+    case 'gemini': {
+      const cleanModel = model.replace(/^models\//, '') || model
+      return `/v1beta/models/${encodeURIComponent(cleanModel)}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`
+    }
   }
 }
 
@@ -104,16 +138,37 @@ export function retargetSameProtocolPath(pathname: string, protocol: ApiProtocol
   const info = geminiModelAction(pathname.split('?')[0])
   if (!info) return pathname
   const query = pathname.includes('?') ? pathname.slice(pathname.indexOf('?')) : ''
-  return `/${info.version}/models/${encodeURIComponent(model)}:${info.action}${query}`
+  const cleanModel = model.replace(/^models\//, '') || model
+  return `/${info.version}/models/${encodeURIComponent(cleanModel)}:${info.action}${query}`
 }
 
 /** 显式入口和实际生成端点冲突时给出提示，不能把 Chat 请求伪装成 Responses。 */
 export function protocolEntryMismatch(path: string, format: LogProtocol): string | null {
   const segments = path.split('?')[0].split('/').filter(Boolean)
-  const namespace = protocolFromRoutePrefix(segments[0]) || protocolFromRoutePrefix(segments[1] || '')
+  const rootPrefix = protocolFromRoutePrefix(segments[0])
+  const namespace = rootPrefix || protocolFromRoutePrefix(segments[1] || '')
   const actual = format === 'openai' ? 'openai-chat' : format
   if (!namespace || namespace === actual) return null
-  const endpoint = detectGenerationProtocol(`/${segments.slice(protocolFromRoutePrefix(segments[0]) ? 1 : 2).join('/')}`)
+  const tail = segments.slice(rootPrefix ? 1 : 2)
+  let normalized = tail
+  if (namespace === 'gemini') {
+    if (tail[0] === 'v1' || tail[0] === 'v1beta') {
+      let idx = 0
+      while (idx + 1 < tail.length && (tail[idx + 1] === 'v1' || tail[idx + 1] === 'v1beta')) idx++
+      normalized = tail.slice(idx)
+    } else if (tail[0] === 'models') {
+      normalized = ['v1beta', ...tail]
+    }
+  } else {
+    if (tail[0] === 'v1') {
+      let idx = 0
+      while (idx + 1 < tail.length && tail[idx + 1] === 'v1') idx++
+      normalized = tail.slice(idx)
+    } else if (['chat', 'responses', 'messages', 'complete', 'models'].includes(tail[0] || '')) {
+      normalized = ['v1', ...tail]
+    }
+  }
+  const endpoint = detectGenerationProtocol(`/${normalized.join('/')}`)
   if (!endpoint || endpoint !== actual) return null
   const fullPath = `${segments[0] === PROTOCOL_ROUTE_PREFIX[namespace] ? '' : `/${segments[0]}`}${PROTOCOL_ENDPOINT_PATH[namespace]}`
   return `入口选择了 ${protocolLabel(namespace)}，但客户端实际发送了 ${protocolLabel(actual)} 请求。若要使用 ${protocolLabel(namespace)}，请在客户端选择对应 API 并使用完整端点 ${fullPath}；仅修改基础地址不会改变请求格式。`

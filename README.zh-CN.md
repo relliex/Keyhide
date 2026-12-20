@@ -9,8 +9,8 @@
 让真实上游 API 密钥彻底远离业务代码与环境变量，通过 `127.0.0.1` 统一聚合多平台额度与自动故障转移，并在 OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Google Gemini 四大协议间无缝互通。
 
 <p>
-  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview">
-    <img src="https://img.shields.io/badge/release-v1.2.0--preview-7c3aed?style=for-the-badge" alt="Release v1.2.0-preview" />
+  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0">
+    <img src="https://img.shields.io/badge/release-v1.2.0-7c3aed?style=for-the-badge" alt="Release v1.2.0" />
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0ea5e9?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Electron-45-47848f?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 45" />
@@ -35,7 +35,7 @@
   <a href="#智能路由故障转移与上下文控制">路由与上下文</a> ·
   <a href="#桌面端体验浅色与深色双主题">界面预览</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#v120-preview-核心升级">1.2.0-preview 亮点</a>
+  <a href="#v120-核心升级">1.2.0 亮点</a>
 </p>
 
 </div>
@@ -71,8 +71,8 @@ Keyhide 将下游接入拆分为四个互不冲突的专用端口前缀，避免
 
 | 下游协议入口 | SDK Base URL | 完整请求路径 | 典型适用客户端 |
 | :--- | :--- | :--- | :--- |
-| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat/v1` | `/chat/v1/chat/completions` | 标准 OpenAI SDK、NextChat、Open WebUI |
-| **OpenAI Responses** | `http://127.0.0.1:7860/responses/v1` | `/responses/v1/responses` | Codex CLI、Responses SDK *(CC Switch 需使用完整 URL 模式)* |
+| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat` | `/chat/v1/chat/completions` | 标准 OpenAI SDK、NextChat、Open WebUI、CC Switch |
+| **OpenAI Responses** | `http://127.0.0.1:7860/responses` | `/responses/v1/responses` | Codex CLI、Responses SDK、CC Switch |
 | **Anthropic Messages** | `http://127.0.0.1:7860/claude` | `/claude/v1/messages` | Claude Code、Anthropic Python/TS SDK |
 | **Gemini Native** | `http://127.0.0.1:7860/gemini` | `/gemini/v1beta/models/{model}:generateContent` | Google GenAI SDK、Gemini REST *(流式使用 `:streamGenerateContent?alt=sse`)* |
 
@@ -146,19 +146,19 @@ Keyhide 基于 Electron 构建现代化桌面控制台，默认提供跟随系�
 
 ### 1. 下载桌面安装包（Windows x64）
 
-前往 [GitHub Releases（v1.2.0-preview）](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview) 下载最新版预览构建：
+前往 [GitHub Releases（v1.2.0）](https://github.com/relliex/Keyhide/releases/tag/v1.2.0) 下载最新版预览构建：
 
 | 安装形式 | 文件名 | 体积 | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| **标准安装包** | [`Keyhide-Setup-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Setup-1.2.0-preview.exe) | 118 MB | 常规 Windows 安装，自动创建开始菜单与快捷方式 |
-| **绿色便携版** | [`Keyhide-Portable-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Portable-1.2.0-preview.exe) | 153 MB | 免安装直接运行，便于 U 盘或隔离环境使用 |
+| **标准安装包** | [`Keyhide-Setup-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Setup-1.2.0.exe) | 118 MB | 常规 Windows 安装，自动创建开始菜单与快捷方式 |
+| **绿色便携版** | [`Keyhide-Portable-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Portable-1.2.0.exe) | 153 MB | 免安装直接运行，便于 U 盘或隔离环境使用 |
 
 <details>
-<summary><strong>SHA-256 文件校验摘要（v1.2.0-preview）</strong></summary>
+<summary><strong>SHA-256 文件校验摘要（v1.2.0）</strong></summary>
 
 ```text
-5f05d33cfca2a75f3738d096dfef34a76fc066c881bcbc3c61df5587b694824a  Keyhide-Setup-1.2.0-preview.exe
-e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portable-1.2.0-preview.exe
+3df7f3d4e4db8506c9168057c8cc652c37cadc2e80888e750be9510b5be18f84  Keyhide-Setup-1.2.0.exe
+da81920c997e559149f0ce3c246df2193fd443be4143db5f65738c379d7d5496  Keyhide-Portable-1.2.0.exe
 ```
 
 </details>
@@ -179,7 +179,7 @@ e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portab
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:7860/chat/v1",
+    base_url="http://127.0.0.1:7860/chat",
     api_key="sk-keyhide-your-local-access-key",
 )
 
@@ -257,14 +257,14 @@ npm run build:win
 
 ---
 
-## v1.2.0-preview 核心升级
+## v1.2.0 核心升级
 
-- **四协议统一 IR 与直通引擎**：重构 `/chat/v1`、`/responses/v1`、`/claude` 与 `/gemini` 四大入口，支持 UTF-8 字节区间直通改写、工具调用/推理块双向转换、Gemini `thoughtSignature` 留存、伪流式合成与 SSE 心跳保活。
+- **四协议统一 IR 与直通引擎**：重构 `/chat`、`/responses`、`/claude` 与 `/gemini` 四大入口，支持 UTF-8 字节区间直通改写、工具调用/推理块双向转换、Gemini `thoughtSignature` 留存、伪流式合成与 SSE 心跳保活。
 - **智能路由与故障隔离**：新增 `auto` / `by-model` / `by-path` 路由模式、别名归属平台优先逻辑、`[1m]` 后缀识别，以及 `cooldown` / `ignore` / `disable` 三档密钥错误隔离，防止调用方 `400` 错误误伤健康密钥。
 - **上下文限额与 Claude Code 适配**：支持 `maxContextTokens` 配置与多候选保守最小值计算，内置 Claude Code JSON 与 PowerShell 启动配置导出器。
 - **桌面界面与运行时优化**：全新亮/暗/系统三态主题（含 preload 首帧防闪烁同步）、`Ctrl+K` 与 `Alt+1..6` 快捷键、Fastify 延迟加载、压缩 SSE 用量解析与防抖批量持久化。
 
-完整变更说明请参阅 [GitHub Releases — v1.2.0-preview](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview)。
+完整变更说明请参阅 [GitHub Releases — v1.2.0](https://github.com/relliex/Keyhide/releases/tag/v1.2.0)。
 
 ---
 

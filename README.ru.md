@@ -9,8 +9,8 @@
 Храните настоящие API-ключи отдельно от исходного кода и `.env`, распределяйте квоты между платформами с автоматическим переключением при сбоях и свободно работайте с OpenAI Chat, OpenAI Responses, Anthropic Messages и Google Gemini через `127.0.0.1`.
 
 <p>
-  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview">
-    <img src="https://img.shields.io/badge/release-v1.2.0--preview-7c3aed?style=for-the-badge" alt="Версия v1.2.0-preview" />
+  <a href="https://github.com/relliex/Keyhide/releases/tag/v1.2.0">
+    <img src="https://img.shields.io/badge/release-v1.2.0-7c3aed?style=for-the-badge" alt="Версия v1.2.0" />
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0ea5e9?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Electron-45-47848f?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 45" />
@@ -35,7 +35,7 @@
   <a href="#умная-маршрутизация-и-управление-контекстом">Маршрутизация и контекст</a> ·
   <a href="#десктопный-интерфейс-светлая-и-тёмная-темы">Интерфейс</a> ·
   <a href="#быстрый-старт">Быстрый старт</a> ·
-  <a href="#что-нового-в-v120-preview">v1.2.0-preview</a>
+  <a href="#что-нового-в-v120">v1.2.0</a>
 </p>
 
 </div>
@@ -71,8 +71,8 @@ Keyhide разделяет клиентские протоколы на четы
 
 | Протокол клиента | Базовый URL для SDK | Полный путь эндпоинта | Подходящие клиенты |
 | :--- | :--- | :--- | :--- |
-| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat/v1` | `/chat/v1/chat/completions` | Стандартные OpenAI SDK, NextChat, Open WebUI |
-| **OpenAI Responses** | `http://127.0.0.1:7860/responses/v1` | `/responses/v1/responses` | Codex CLI, Responses SDK *(CC Switch: режим Full URL)* |
+| **OpenAI Chat Completions** | `http://127.0.0.1:7860/chat` | `/chat/v1/chat/completions` | Стандартные OpenAI SDK, NextChat, Open WebUI, CC Switch |
+| **OpenAI Responses** | `http://127.0.0.1:7860/responses` | `/responses/v1/responses` | Codex CLI, Responses SDK, CC Switch |
 | **Anthropic Messages** | `http://127.0.0.1:7860/claude` | `/claude/v1/messages` | Claude Code, Anthropic Python/TS SDK |
 | **Gemini Native** | `http://127.0.0.1:7860/gemini` | `/gemini/v1beta/models/{model}:generateContent` | Google GenAI SDK, Gemini REST *(SSE через `:streamGenerateContent?alt=sse`)* |
 
@@ -146,19 +146,19 @@ Keyhide поставляется как настольное приложени�
 
 ### 1. Скачать готовую сборку (Windows x64)
 
-Скачайте актуальную предварительную сборку на странице [GitHub Releases (`v1.2.0-preview`)](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview):
+Скачайте актуальную предварительную сборку на странице [GitHub Releases (`v1.2.0`)](https://github.com/relliex/Keyhide/releases/tag/v1.2.0):
 
 | Тип сборки | Файл | Размер | Назначение |
 | :--- | :--- | :--- | :--- |
-| **Установщик** | [`Keyhide-Setup-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Setup-1.2.0-preview.exe) | 118 МБ | Стандартная установка в Windows с ярлыками |
-| **Портативная** | [`Keyhide-Portable-1.2.0-preview.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0-preview/Keyhide-Portable-1.2.0-preview.exe) | 153 МБ | Запуск напрямую без установки |
+| **Установщик** | [`Keyhide-Setup-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Setup-1.2.0.exe) | 118 МБ | Стандартная установка в Windows с ярлыками |
+| **Портативная** | [`Keyhide-Portable-1.2.0.exe`](https://github.com/relliex/Keyhide/releases/download/v1.2.0/Keyhide-Portable-1.2.0.exe) | 153 МБ | Запуск напрямую без установки |
 
 <details>
-<summary><strong>Контрольные суммы SHA-256 (v1.2.0-preview)</strong></summary>
+<summary><strong>Контрольные суммы SHA-256 (v1.2.0)</strong></summary>
 
 ```text
-5f05d33cfca2a75f3738d096dfef34a76fc066c881bcbc3c61df5587b694824a  Keyhide-Setup-1.2.0-preview.exe
-e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portable-1.2.0-preview.exe
+3df7f3d4e4db8506c9168057c8cc652c37cadc2e80888e750be9510b5be18f84  Keyhide-Setup-1.2.0.exe
+da81920c997e559149f0ce3c246df2193fd443be4143db5f65738c379d7d5496  Keyhide-Portable-1.2.0.exe
 ```
 
 </details>
@@ -179,7 +179,7 @@ e710be18979393aa399ef8047e681fa87fe736ba42b8fe90a450a29c7ea1df2f  Keyhide-Portab
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:7860/chat/v1",
+    base_url="http://127.0.0.1:7860/chat",
     api_key="sk-keyhide-your-local-access-key",
 )
 
@@ -257,14 +257,14 @@ npm run build:win
 
 ---
 
-## Что нового в v1.2.0-preview
+## Что нового в v1.2.0
 
-- **Единый IR-движок для 4 протоколов и нативный passthrough**: Отдельные точки входа `/chat/v1`, `/responses/v1`, `/claude` и `/gemini`, точечная UTF-8 подстановка модели, двусторонняя трансляция инструментов и рассуждений, сохранение `thoughtSignature`, синтетический стриминг и SSE keepalive.
+- **Единый IR-движок для 4 протоколов и нативный passthrough**: Отдельные точки входа `/chat`, `/responses`, `/claude` и `/gemini`, точечная UTF-8 подстановка модели, двусторонняя трансляция инструментов и рассуждений, сохранение `thoughtSignature`, синтетический стриминг и SSE keepalive.
 - **Умная маршрутизация и изоляция ключей**: Режимы `auto` / `by-model` / `by-path`, приоритет владельца псевдонима, суффикс `[1m]` и политики `cooldown` / `ignore` / `disable`, защищающие ключи от клиентских ошибок `400`.
 - **Управление контекстом и профили Claude Code**: Ограничения `maxContextTokens`, консервативный расчёт среди кандидатов и генератор конфигураций JSON / PowerShell для Claude Code.
 - **Обновлённый интерфейс и производительность**: Светлая/тёмная/системная темы без мерцания при старте, горячие клавиши `Ctrl+K` и `Alt+1..6`, ленивая загрузка Fastify, разбор токенов из сжатого SSE и пакетное сохранение данных.
 
-Полный список изменений доступен на [GitHub Releases — v1.2.0-preview](https://github.com/relliex/Keyhide/releases/tag/v1.2.0-preview).
+Полный список изменений доступен на [GitHub Releases — v1.2.0](https://github.com/relliex/Keyhide/releases/tag/v1.2.0).
 
 ---
 
