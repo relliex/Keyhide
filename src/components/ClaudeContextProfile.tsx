@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useAppStore } from '../stores/app'
 import { Button, Card, CopyButton, Input, Select } from './ui'
 import { aliasValidationError, publicModelNames } from '../../electron/shared/models'
-import { claudeContextProfile, claudePowerShellLaunch, contextRequestAlias } from '../../electron/shared/claude-context'
+import { claudeContextProfile, claudePowerShellLaunch, claudeShellLaunch, contextRequestAlias } from '../../electron/shared/claude-context'
 import { clientBaseUrl, errorMessage, usableKeys } from '../lib/utils'
 
 export function ClaudeContextProfile() {
@@ -25,6 +25,7 @@ export function ClaudeContextProfile() {
   const profile = current ? claudeContextProfile(current.platform, current.model, requestModel, clientBaseUrl(data.proxy), exact, Number(output)) : {}
   const config = ready && profile.config ? JSON.stringify(profile.config, null, 2) : ''
   const powershell = ready && profile.config ? claudePowerShellLaunch((profile.config as { env: Record<string, string> }).env, requestModel) : ''
+  const shell = ready && profile.config ? claudeShellLaunch((profile.config as { env: Record<string, string> }).env, requestModel) : ''
   const prepare = async () => {
     if (!current || !entry || busy) return
     setBusy(true)
@@ -52,6 +53,7 @@ export function ClaudeContextProfile() {
         <div className="section-heading mt-5"><h3 className="text-sm font-medium">客户端设置片段</h3><CopyButton text={config} label="复制上下文配置" /></div><pre className="code-block" data-testid="claude-context-config">{config}</pre>
         <p className="mt-3 text-xs leading-relaxed text-text-muted">将 env 与设置项合并到你使用的 Claude Code 客户端配置，而不是覆盖整个文件。将 YOUR_KEYHIDE_KEY 替换为本地接入 Key，并重新启动；已有 modelOverrides、behavesAs 或模型白名单可能覆盖或过滤自定义名称。</p>
         <details className="mt-4"><summary className="cursor-pointer text-xs text-text-secondary">Windows PowerShell 单次启动方式</summary><div className="mt-3 flex justify-end"><CopyButton text={powershell} label="复制 PowerShell 启动配置" /></div><pre className="code-block mt-2" data-testid="claude-context-powershell">{powershell}</pre></details>
+        <details className="mt-4"><summary className="cursor-pointer text-xs text-text-secondary">macOS / Linux 终端（bash / zsh）单次启动方式</summary><div className="mt-3 flex justify-end"><CopyButton text={shell} label="复制终端启动配置" /></div><pre className="code-block mt-2" data-testid="claude-context-shell">{shell}</pre></details>
         <p className="mt-3 text-xs leading-relaxed text-text-muted">最大上下文是当前会话的单个值，不会随 /model 切换自动改容量；不同容量使用不同启动配置。压缩阈值受输出预留影响，不等于填满窗口才压缩。不要使用 DISABLE_COMPACT，它会关闭全部压缩。启动脚本只支持独立 CLI；嵌入式客户端可能由宿主管理模型。</p>
       </>}
     </>}

@@ -1,4 +1,4 @@
-import { join } from 'path'
+import { join, isAbsolute } from 'path'
 import { readFileSync, existsSync, mkdirSync } from 'fs'
 import { randomBytes, createCipheriv, createDecipheriv, scryptSync } from 'crypto'
 import { hostname, userInfo, homedir } from 'os'
@@ -11,9 +11,14 @@ const SALT_FILE = 'keyhide.salt'
 function generateId(): string { return randomBytes(12).toString('hex') }
 function generateMaskedKey(): string { return 'sk-keyhide-' + randomBytes(16).toString('hex') }
 function getDataDir(): string {
-  return process.env.KEYHIDE_USER_DATA_DIR
-    ? join(process.env.KEYHIDE_USER_DATA_DIR, 'data')
-    : join(homedir(), 'AppData', 'LocalLow', 'Keyhide')
+  if (process.env.KEYHIDE_USER_DATA_DIR) return join(process.env.KEYHIDE_USER_DATA_DIR, 'data')
+  if (process.platform === 'linux') {
+    // XDG Base Directory: $XDG_DATA_HOME/keyhide, defaulting to ~/.local/share/keyhide.
+    const xdg = process.env.XDG_DATA_HOME?.trim()
+    return join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.local', 'share'), 'keyhide')
+  }
+  if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'Keyhide')
+  return join(homedir(), 'AppData', 'LocalLow', 'Keyhide')
 }
 function getDataPath(): string { return join(getDataDir(), DATA_FILE) }
 function getSaltPath(): string { return join(getDataDir(), SALT_FILE) }

@@ -5,6 +5,7 @@
   "main": "./out/main/index.js",
   "author": "keyhide",
   "license": "MIT",
+  "desktopName": "com.keyhide.app.desktop",
   "scripts": {
     "dev": "electron-vite dev",
     "dev:ui": "vite --config vite.preview.config.ts",
@@ -87,9 +88,16 @@
     },
     "linux": {
       "target": [
-        "AppImage"
+        "AppImage",
+        "deb",
+        "tar.gz"
       ],
-      "icon": "resources/icon.png"
+      "icon": "resources/icon.png",
+      "executableName": "keyhide",
+      "syncDesktopName": true,
+      "category": "Development",
+      "synopsis": "本地 AI 中转代理与 API 密钥保护工作台",
+      "maintainer": "keyhide"
     }
   }
 }

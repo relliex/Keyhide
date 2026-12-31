@@ -8,7 +8,7 @@
   :root { --sidebar-width: 216px; }
   * { box-sizing: border-box; }
   html, body, #root { width: 100%; height: 100%; overflow: hidden; }
-  body { font-family: 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif; background: var(--canvas); color: var(--ink); -webkit-font-smoothing: antialiased; }
+  body { font-family: 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', 'Noto Sans SC', 'WenQuanYi Micro Hei', system-ui, sans-serif; background: var(--canvas); color: var(--ink); -webkit-font-smoothing: antialiased; }
   button, input, textarea, select { font: inherit; }
   button { cursor: pointer; }
   button:disabled { cursor: not-allowed; }
@@ -180,7 +180,7 @@
   .connection-details--compact .connection-key, .connection-details--compact .connection-model { display: block; margin: 0; padding: 0; border: 0; }
   .connection-details--compact .credential-row { min-height: 46px; padding: 5px 6px 5px 12px; gap: 5px; }
   .connection-details--compact .credential-row code { letter-spacing: 1px; }
-  .connection-details--compact .connection-model-value .input { padding: 0; border: 0; border-radius: 0; background: transparent; font-family: 'Cascadia Code', Consolas, monospace; font-size: 12px; min-height: 32px; }
+  .connection-details--compact .connection-model-value .input { padding: 0; border: 0; border-radius: 0; background: transparent; font-family: 'Cascadia Code', Consolas, 'DejaVu Sans Mono', 'Noto Sans Mono', monospace; font-size: 12px; min-height: 32px; }
   .connection-model-value .input:focus { outline-offset: 2px; }
   .connection-footnote { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 5px 16px; margin-top: 12px; color: var(--muted); font-size: 11px; line-height: 1.6; }
   .connection-footnote .sdk-endpoint-hint { margin: 0; font-size: 11px; }

@@ -16,6 +16,12 @@ export function claudePowerShellLaunch(env: Record<string, string>, requestModel
   return Object.entries(env).map(([name, value]) => `$env:${name} = ${quote(value)}`).join('\n') + `\nclaude --model ${quote(requestModel)}`
 }
 
+/** POSIX shell (bash/zsh) equivalent for Linux and macOS terminals. */
+export function claudeShellLaunch(env: Record<string, string>, requestModel: string): string {
+  const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
+  return Object.entries(env).map(([name, value]) => `export ${name}=${quote(value)}`).join('\n') + `\nclaude --model ${quote(requestModel)}`
+}
+
 export function claudeContextProfile(platform: UpstreamPlatform, model: string, requestModel: string, baseUrl: string, exactWindow: boolean, maxOutputTokens: number): { config?: Record<string, unknown>; error?: string } {
   const context = platform.modelAliases.find((entry) => entry.model === model)?.maxContextTokens
   if (context === undefined) return { error: '请先在模型目录保存该真实模型的最大上下文。' }

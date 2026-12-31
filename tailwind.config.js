@@ -12,8 +12,8 @@ module.exports = {
         text: { primary: 'rgb(var(--ink-rgb) / <alpha-value>)', secondary: 'rgb(var(--secondary-rgb) / <alpha-value>)', muted: 'rgb(var(--muted-rgb) / <alpha-value>)' }
       },
       fontFamily: {
-        sans: ['Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'system-ui', 'sans-serif'],
-        mono: ['Cascadia Code', 'Consolas', 'monospace']
+        sans: ['Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', 'Noto Sans SC', 'WenQuanYi Micro Hei', 'system-ui', 'sans-serif'],
+        mono: ['Cascadia Code', 'Consolas', 'JetBrains Mono', 'DejaVu Sans Mono', 'Noto Sans Mono', 'monospace']
       }
     }
   },

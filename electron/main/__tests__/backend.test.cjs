@@ -10,6 +10,12 @@ const { loadBackend } = require('./load-backend.cjs')
 const root = path.resolve(__dirname, '..')
 const expectedVersion = JSON.parse(fs.readFileSync(path.join(root, '../../package.json'), 'utf8')).build.extraMetadata.version
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+// Mirrors getDataDir() in database.ts: Windows keeps AppData\LocalLow, Linux uses XDG, macOS Application Support.
+const dataDir = (home) => process.platform === 'linux'
+  ? path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'keyhide')
+  : process.platform === 'darwin'
+    ? path.join(home, 'Library', 'Application Support', 'Keyhide')
+    : path.join(home, 'AppData', 'LocalLow', 'Keyhide')
 
 async function listen(server, host = '127.0.0.1') {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, host, resolve) })
@@ -544,7 +550,7 @@ test('validation rejects malformed imported config atomically and allows legitim
 test('atomic persistence retains encrypted original and cache on write failure and removes temp files', async (t) => {
   const f = await fixture(t)
   f.platform('http://localhost:1', ['private-secret'])
-  const dataPath = path.join(f.home, 'AppData', 'LocalLow', 'Keyhide', 'keyhide.enc')
+  const dataPath = path.join(dataDir(f.home), 'keyhide.enc')
   const original = fs.readFileSync(dataPath)
   assert.equal(original.includes(Buffer.from('private-secret')), false)
   const before = f.db.getData()
@@ -560,7 +566,7 @@ test('corrupted encrypted data recovers backup and preserves damaged ciphertext'
   const f = await fixture(t)
   const p = f.platform('http://localhost:1', ['secret'])
   f.db.saveSettings({ autoStartProxy: true })
-  const dir = path.join(f.home, 'AppData', 'LocalLow', 'Keyhide')
+  const dir = dataDir(f.home)
   fs.writeFileSync(path.join(dir, 'keyhide.enc'), Buffer.from('damaged ciphertext'))
   const reloaded = f.reload().getData()
   assert.equal(reloaded.platforms[0].id, p.id)
